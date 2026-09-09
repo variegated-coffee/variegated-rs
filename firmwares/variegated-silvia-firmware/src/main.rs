@@ -1162,9 +1162,9 @@ async fn main_task(spawner: Spawner) -> ! {
         // 200 ms and no output averaging, matching the GS3's PIO counter on the same
         // measurement. Resolution is ±1 pulse over the window whatever the speed, so this is
         // ±9 rpm, and at 32 pulses per revolution even a slow pump puts plenty of edges in a
-        // fifth of a second. Nothing reads this signal yet -- `Group::new` below is passed
-        // `None` -- so the settings are here to match the other machine rather than because
-        // anything depends on them.
+        // fifth of a second. `Group::new` below now takes a receiver on this, so these
+        // settings are what the recorded number is made of rather than a shape kept to match
+        // the other machine.
         Duration::from_millis(200),
         false,
     );
@@ -1214,14 +1214,35 @@ async fn main_task(spawner: Spawner) -> ! {
         Some(prs_sig.receiver().unwrap()),
         Some(flow_meter_sig.receiver().unwrap()),
         Some(input_volume_sig.receiver().unwrap()),
-        None, // output_flow_sig has different raw type (i32) than flow_meter_sig (f32)
+        // Output flow, from whichever scale this build has. Was an unconditional `None` on
+        // the strength of a comment claiming this watch carried a different raw type than
+        // `flow_meter_sig` -- it never did; both are `SensorReading<FlowRateType>`, and the
+        // line dates from 2623db5, when this file was still `examples/single-boiler`.
+        //
+        // Ungated, unlike the GS3's: `output_flow_sig` is declared unconditionally here and
+        // has a sender in both builds -- the Bluetooth scale's, or the Gravity's.
+        //
+        // Two things were broken by its absence, not just the shot log's column.
+        // `GroupBrewControlMode::OutputFlowRate` reads this through
+        // `get_output_flow_rate().unwrap_or(0.0)`, so its PID has been running against a
+        // permanently-zero process variable and commanding full output; and the machine
+        // advertises `SensorCapability::OutputFlowRate` below, which was a claim it could
+        // not honour.
+        Some(output_flow_sig.receiver().unwrap()),
         Some(output_weight_sig.receiver().unwrap()),
         None, // output_temperature_sensor
         None, // output_ec_sensor
-        // pump_rpm_sensor. This machine has a tacho -- `pump_rpm_sig` above, on PWM input
-        // capture -- but wiring it is untested on this hardware and deliberately out of
-        // scope here. Passing it is a one-line change when someone can verify it.
-        None,
+        // The gear pump's tacho, on PWM input capture -- see `pump_frequency_counter` above.
+        // 32 pulses per revolution converted as `Hz * 60/32`, which is the GS3's conversion
+        // on the same measurement; only the counting mechanism differs (PWM capture here,
+        // PIO there).
+        //
+        // Left `None` in the format-v5 work as untested on this hardware. Enabled now, with
+        // the number to be checked on the machine rather than assumed: at 32 pulses/rev a
+        // gear pump running 300-5000 rpm is 160-2667 Hz, so a reading outside that band
+        // while the pump is running means the pulses-per-revolution assumption is wrong for
+        // the pump actually fitted.
+        Some(pump_rpm_sig.receiver().unwrap()),
         // brew_sensor_commands. This machine has no Belka Portal and no `belka` feature, so
         // the controller's graph calls drop here.
         None,
