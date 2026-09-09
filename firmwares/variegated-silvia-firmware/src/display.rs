@@ -31,7 +31,9 @@ use crate::rotary::RoutineParameterEditState;
 use variegated_machine_menu::{format_value, unit_suffix, ParameterRow, UnitStyle};
 use variegated_instrumentation::async_task_loop;
 
-use crate::{DisplayPeripherals, RoutineRepository, StatusSubscriber, GRAVITY_PERIPHERAL_ID};
+// `GROUP_SCALE_PERIPHERAL_ID` rather than either make's id: the indicator says whether the
+// group's scale is connected, and which scale that is is a build-time choice.
+use crate::{DisplayPeripherals, RoutineRepository, StatusSubscriber, GROUP_SCALE_PERIPHERAL_ID};
 use crate::rotary::{IdleSubState, ScaleSettingsSubState, UIState, UIStatus, ConfigEditType};
 use crate::list_menu::{ListMenuItem, ListMenuType};
 use variegated_menu::{ListGeometry, ListNav};
@@ -66,8 +68,12 @@ pub struct DisplayController {
 const IDENTIFY_FLASH_DURATION: Duration = Duration::from_secs(3);
 
 /// The receiver [`DisplayController`] takes for identify requests.
+///
+/// `SyncSendRawMutex` because the controller holds the sending half, and the controller's
+/// whole channel family shares one raw mutex -- see the note on `COMMAND_CHANNEL` in
+/// `main.rs`.
 pub type IdentifyReceiver =
-    embassy_sync::watch::Receiver<'static, NoopRawMutex, Instant, 2>;
+    embassy_sync::watch::Receiver<'static, variegated_hal::SyncSendRawMutex, Instant, 2>;
 
 impl DisplayController {
     pub fn new(
@@ -462,8 +468,8 @@ impl DisplayController {
             .unwrap();
         y_pos += 7;
         
-        // Check for Gravity scale
-        let scale_status = if let Some(scale_info) = self.status.peripheral_status.peripherals.get(&GRAVITY_PERIPHERAL_ID) {
+        // Check for the group's scale, whichever make this build has
+        let scale_status = if let Some(scale_info) = self.status.peripheral_status.peripherals.get(&GROUP_SCALE_PERIPHERAL_ID) {
             if scale_info.peripheral_type == PeripheralType::Scale {
                 if scale_info.is_available {
                     "Scale: Connected"

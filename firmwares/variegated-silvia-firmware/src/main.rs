@@ -14,11 +14,16 @@ use core::fmt::Debug;
 use core::pin::Pin;
 use defmt::{info, unwrap, warn};
 use heapless::index_map::FnvIndexMap;
+#[cfg(feature = "gravity")]
 use embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice;
 use embassy_executor::{Executor, Spawner};
 use embassy_rp::gpio::Level::{High, Low};
 use embassy_rp::gpio::{Input, Output, Pull};
-use embassy_rp::{dma, i2c, pio, pwm, spi, uart, usb, watchdog, Peri};
+use embassy_rp::{dma, pio, pwm, spi, uart, usb, watchdog, Peri};
+// Split out of the list above: the only things naming `i2c` are the Qwiic bus and its
+// interrupt, and both go with the Gravity.
+#[cfg(feature = "gravity")]
+use embassy_rp::i2c;
 use embassy_rp::spi::{Async, Phase, Polarity, Spi};
 use embedded_alloc::LlffHeap as Heap;
 use embassy_sync::blocking_mutex::raw::{CriticalSectionRawMutex, NoopRawMutex};
@@ -44,6 +49,7 @@ use variegated_hal::adc::ads124s08::Ads124S08Sensor;
 use variegated_hal::adc::ads124s08::MeasurementType::{RatiometricLowSide, SingleEnded};
 use variegated_hal::machine_mechanism::single_boiler_mechanism::{SingleBoilerBrewMechanism, SingleBoilerMechanism};
 use embassy_rp::bind_interrupts;
+#[cfg(feature = "gravity")]
 use embassy_rp::i2c::I2c;
 use embassy_rp::pio::Pio;
 use embassy_rp::pio_programs::rotary_encoder::{PioEncoder, PioEncoderProgram};
@@ -60,12 +66,24 @@ use variegated_controller_lib::schedule::{run_schedule, ScheduleStore as Schedul
 use variegated_controller_lib::settings::SettingsStorage;
 use variegated_controller_types::{BoilerConfiguration, Configuration, DutyCycleType, FlowRateType, InputCommand, InputVolumeType, MachineCommand, MachineConfiguration, MachineDefinition, PressureType, RPMType, Status, StorageCommand, TankConfiguration, TemperatureType, WeightType, BoilerDefinition, GroupDefinition, BoilerType, SensorCapability, ActuatorCapability, ControlModeCapability, PeripheralDefinition, PeripheralType};
 use variegated_controller_types::SingleGroupControllerGroups::SingleGroup;
+#[cfg(feature = "gravity")]
 use variegated_gravity_driver::{Gravity, Channel as GravityChannel};
 use variegated_hal::gpio::gpio_command_sender::{GpioCommandSender, GpioStatusLambdaCommandSender};
 use variegated_hal::gpio::gpio_pwm_frequency_counter::GpioTransformingFrequencyCounter;
 use variegated_hal::gpio::gpio_binary_solenoid_valve::GpioBinarySolenoidValve;
-use variegated_hal::scale::{gravity, ScaleController};
+use variegated_hal::scale::ScaleController;
+// The cross-executor raw mutex. Not otherwise needed on this single-core board, but
+// `BluetoothScaleController`'s `Send` futures rule out `NoopRawMutex` -- see the note on
+// `BLUETOOTH_SCALE_COMMAND_CHANNEL`.
+use variegated_hal::SyncSendRawMutex;
+#[cfg(feature = "gravity")]
+use variegated_hal::scale::gravity;
+#[cfg(feature = "gravity")]
 use variegated_hal::scale::gravity::{GravityController, GravityDevice, GravityStatusProvider};
+#[cfg(feature = "bluetooth-group-1-scale")]
+use variegated_hal::scale::bluetooth::{
+    BluetoothScale, BluetoothScaleController, BluetoothScaleStatusProvider, BluetoothScaleUpdate,
+};
 use variegated_instrumentation::{define_counters, define_indicators, PerformanceCounters, PerformanceIndicators};
 use variegated_comms::esp_transceiver_main;
 use variegated_controller_types::shot_upload::ShotUploadConfig;
@@ -81,7 +99,21 @@ use variegated_debug::sampler::{set_sample_interval_ms, Sampler};
 use variegated_debug::usb_cdc::{self, DebugUsbResources};
 use crate::rotary::{UIStatus};
 
+#[cfg(feature = "gravity")]
 pub const GRAVITY_PERIPHERAL_ID: u16 = 0x5C1E;
+
+/// The scale under the group, owned by the comms processor.
+///
+/// **This must equal `BLUETOOTH_GROUP_1_SCALE_PERIPHERAL_ID` in the comms firmware's
+/// `config.rs`.** The two firmwares are separate binaries on separate chips, so the compiler
+/// cannot check it; a mismatch is silent, and shows up as weights that arrive over the UART
+/// and are dropped by the dispatcher for want of a matching id.
+///
+/// The id names a *role*, not a make of scale -- whatever sits under this machine's spout,
+/// ACAIA or Bookoo. It is `GROUP_1` in the shared vocabulary even though this machine has
+/// only one group, because the number has to agree across both processors and the web UI.
+#[cfg(feature = "bluetooth-group-1-scale")]
+pub const BLUETOOTH_GROUP_1_SCALE_PERIPHERAL_ID: u16 = 0xB5C0;
 
 /// A Bluetooth input device -- a dial or keypad that drives this machine's UI.
 ///
@@ -90,15 +122,39 @@ pub const GRAVITY_PERIPHERAL_ID: u16 = 0x5C1E;
 /// cannot check it; a mismatch is silent, and shows up as a dial that pairs, connects, and
 /// then moves nothing.
 ///
-/// Not behind a feature, unlike the scale above. That names hardware either fitted to this
+/// Not behind a feature, unlike the scales above. Those name hardware either fitted to this
 /// machine or not, and the build says which. An input device is an accessory: whether one
 /// exists is expressed by whether the user has associated one, and the role has to be
 /// offered in the association UI before they can.
 pub const BLUETOOTH_INPUT_DEVICE_PERIPHERAL_ID: u16 = 0xBA1D;
 
-// `NoopDispatcher` is `variegated_controller_lib::external_sensor_dispatcher`'s, beside the
-// trait it implements.
-use variegated_controller_lib::external_sensor_dispatcher::NoopDispatcher;
+// The group has one scale, and the two implementations cannot share it.
+//
+// It is not just that `Group` has a single `scale_controller` and a single
+// `output_weight_sensor` -- an ordering could pick a winner for those. It is that
+// `GravityDevice` and `BluetoothScale` are both *senders* on `OUTPUT_WEIGHT_SIGNAL`,
+// and a `Watch` keeps whatever was written last. Two producers at different rates
+// would interleave into a weight series belonging to neither scale, and brew-by-weight
+// would read it as one. That failure is invisible until a shot goes wrong, so it is
+// refused at compile time instead.
+#[cfg(all(feature = "gravity", feature = "bluetooth-group-1-scale"))]
+compile_error!(
+    "features `gravity` and `bluetooth-group-1-scale` are mutually exclusive: both publish \
+     to the group's weight watch, and the group has only one scale. Pick one."
+);
+
+/// Whichever scale this build's group actually has, for consumers that care about "the
+/// group scale" rather than about a particular make of one -- the display's connection
+/// indicator being the only one today.
+#[cfg(feature = "bluetooth-group-1-scale")]
+pub const GROUP_SCALE_PERIPHERAL_ID: u16 = BLUETOOTH_GROUP_1_SCALE_PERIPHERAL_ID;
+#[cfg(all(feature = "gravity", not(feature = "bluetooth-group-1-scale")))]
+pub const GROUP_SCALE_PERIPHERAL_ID: u16 = GRAVITY_PERIPHERAL_ID;
+
+// Beside the trait it implements. `CommsDeviceDispatcher` carries an `Option` per comms-fed
+// device, so this machine names one type whether or not it has a Bluetooth scale -- the
+// scale arm is simply `None` in a `gravity` build.
+use variegated_controller_lib::external_sensor_dispatcher::CommsDeviceDispatcher;
 
 // The shot-log request path. Ungated, unlike the SD types below: `esp_transceiver_task`
 // names these in its signature and that signature exists in every build -- the arms are
@@ -125,7 +181,6 @@ variegated_board_cfg::aliased_bind_interrupts!(struct Irqs {
     // hands the reader whatever has arrived. See `variegated_comms`'s reader loop.
     EspIrq => uart::BufferedInterruptHandler<Esp32PeripheralsUart>;
     RotaryEncoderPioIrq => pio::InterruptHandler<RotaryEncoderPeripheralsPio>;
-    QwiicI2cIrq => i2c::InterruptHandler<QwiicI2cBusPeripheralsI2C>;
     // embassy-rp 0.10 made async DMA interrupt-driven, so every DMA channel
     // passed to `Spi::new` needs a handler. All RP2350 channels share DMA_IRQ_0,
     // and they must be bound in this struct because only one struct may bind a
@@ -149,6 +204,24 @@ variegated_board_cfg::aliased_bind_interrupts!(struct Irqs {
     SdCardPioIrq => pio::InterruptHandler<SdCardPeripheralsPio>;
 });
 
+// The Qwiic bus's interrupt, in a struct of its own.
+//
+// The SD card's binding above says a `cfg` cannot be threaded cleanly *into*
+// `aliased_bind_interrupts!`, and that is still true -- but a second invocation can be gated
+// as a whole, which is what this is. It is legal only because nothing else binds the I2C
+// interrupt; two structs binding one interrupt would not be.
+//
+// Worth the extra struct rather than binding unconditionally, because the alternative is a
+// `QwiicI2cBusPeripherals` that no build without the Gravity ever constructs -- dead code
+// naming pins this board would then leave alone.
+//
+// A `//` comment, not a `///` one: a doc comment on a macro invocation is discarded, and the
+// compiler says so.
+#[cfg(feature = "gravity")]
+variegated_board_cfg::aliased_bind_interrupts!(struct QwiicIrqs {
+    QwiicI2cIrq => i2c::InterruptHandler<QwiicI2cBusPeripheralsI2C>;
+});
+
 /// Ring capacity for each direction of the ESP link's `BufferedUart`.
 ///
 /// The RX figure is the one with a justification. It is the slack the reader has to spend
@@ -165,9 +238,43 @@ const ESP_UART_BUF_LEN: usize = 1024;
 static ESP_UART_TX_BUF: StaticCell<[u8; ESP_UART_BUF_LEN]> = StaticCell::new();
 static ESP_UART_RX_BUF: StaticCell<[u8; ESP_UART_BUF_LEN]> = StaticCell::new();
 
+/// The shot-log storage task's three channel ends, as the transceiver sees them.
+///
+/// Bundled rather than passed one by one because `#[embassy_executor::task]` accepts at most
+/// **sixteen** arguments -- `TaskFn` is implemented up to `T15` in embassy-executor 0.10 --
+/// and adding the Bluetooth scale's two took this task to eighteen. The failure gives no hint
+/// of the cause: every argument type-checks and the macro reports only "task futures must
+/// resolve to `()` or `!`".
+///
+/// These three were the group to take, not an arbitrary three. All are `Some` exactly when
+/// this build has the PIO card and `None` otherwise, so they were never independent -- the
+/// call site already built them as one tuple.
+struct ShotLogLink {
+    query_sender: Option<embassy_sync::channel::Sender<'static, SyncSendRawMutex, ShotLogQuery, 1>>,
+    reply_receiver: Option<embassy_sync::channel::Receiver<'static, SyncSendRawMutex, ShotLogReply, 1>>,
+    event_receiver: Option<embassy_sync::channel::Receiver<'static, SyncSendRawMutex, variegated_controller_types::ShotLogEvent, 2>>,
+}
+
+/// A peripheral the comms processor owns, from this side: where its readings go in, and where
+/// its commands come out.
+///
+/// One struct because the two halves are one peripheral. `dispatcher` is unconditional -- a
+/// build with no Bluetooth scale still needs a type for it, and gets one with every arm
+/// `None` -- while `scale_command_receiver` is `Some` only when there is a scale to command.
+struct CommsPeripheralLink {
+    dispatcher: &'static CommsDeviceDispatcher,
+    scale_command_receiver: Option<embassy_sync::channel::Receiver<'static, SyncSendRawMutex, (variegated_controller_types::PeripheralId, variegated_controller_types::ScaleOp), 4>>,
+}
+
 // Embassy task wrapper for ESP transceiver (single-boiler)
 #[embassy_executor::task]
-async fn esp_transceiver_task(esp_p: Esp32Peripherals, status_receiver: StatusSubscriber, configuration_receiver: ConfigurationSubscriber, routine_repository: &'static RoutineRepository, command_sender: embassy_sync::channel::Sender<'static, embassy_sync::blocking_mutex::raw::NoopRawMutex, variegated_controller_types::MachineCommand, 10>, machine_definition: MachineDefinition, debug_command_sender: embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, DebugCommand, 4>, bluetooth_scan_receiver: embassy_sync::channel::Receiver<'static, NoopRawMutex, u16, 2>, wifi_credentials_receiver: embassy_sync::watch::Receiver<'static, NoopRawMutex, StoredWifiCredentials, 2>, wifi_provisioning_receiver: embassy_sync::channel::Receiver<'static, NoopRawMutex, u32, 2>, shot_upload_config_receiver: embassy_sync::watch::Receiver<'static, NoopRawMutex, ShotUploadConfig, 2>, shot_log_query_sender: Option<embassy_sync::channel::Sender<'static, NoopRawMutex, ShotLogQuery, 1>>, shot_log_reply_receiver: Option<embassy_sync::channel::Receiver<'static, NoopRawMutex, ShotLogReply, 1>>, shot_log_event_receiver: Option<embassy_sync::channel::Receiver<'static, NoopRawMutex, variegated_controller_types::ShotLogEvent, 2>>, input_command_sender: embassy_sync::channel::Sender<'static, NoopRawMutex, InputCommand, 4>, bond_store: &'static BondStoreMutex) {
+async fn esp_transceiver_task(esp_p: Esp32Peripherals, status_receiver: StatusSubscriber, configuration_receiver: ConfigurationSubscriber, routine_repository: &'static RoutineRepository, command_sender: embassy_sync::channel::Sender<'static, SyncSendRawMutex, variegated_controller_types::MachineCommand, 10>, machine_definition: MachineDefinition, debug_command_sender: embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, DebugCommand, 4>, comms_peripherals: CommsPeripheralLink, bluetooth_scan_receiver: embassy_sync::channel::Receiver<'static, SyncSendRawMutex, u16, 2>, wifi_credentials_receiver: embassy_sync::watch::Receiver<'static, SyncSendRawMutex, StoredWifiCredentials, 2>, wifi_provisioning_receiver: embassy_sync::channel::Receiver<'static, SyncSendRawMutex, u32, 2>, shot_upload_config_receiver: embassy_sync::watch::Receiver<'static, SyncSendRawMutex, ShotUploadConfig, 2>, shot_log: ShotLogLink, input_command_sender: embassy_sync::channel::Sender<'static, SyncSendRawMutex, InputCommand, 4>, bond_store: &'static BondStoreMutex) {
+    let CommsPeripheralLink { dispatcher, scale_command_receiver } = comms_peripherals;
+    let ShotLogLink {
+        query_sender: shot_log_query_sender,
+        reply_receiver: shot_log_reply_receiver,
+        event_receiver: shot_log_event_receiver,
+    } = shot_log;
     // One binding for both the UART and the debug relay's byte budget, so the two cannot
     // drift apart.
     //
@@ -206,11 +313,12 @@ async fn esp_transceiver_task(esp_p: Esp32Peripherals, status_receiver: StatusSu
     );
 
     let (uart_tx, uart_rx) = uart.split();
-    // No Bluetooth *scale* on this machine -- its scale is the I2C Gravity, driven
-    // locally -- so there is no scale-command channel to drain. The Bluetooth scan
-    // channel is a different matter: this machine has a comms processor like any other,
-    // so it can carry a Belka Portal or a scale associated later, and `SM` is now fixed
-    // by that receiver rather than being a free choice.
+    // The scale arm is `Some` in a `bluetooth-group-1-scale` build and `None` in a `gravity`
+    // one, where the scale is on I2C and driven locally with no commands crossing the link.
+    // The brew-sensor arm is always `None`: that is the Belka Portal, which is the GS3's.
+    // `SM` is `SyncSendRawMutex` because the scale-command channel cannot be anything else --
+    // see the note on `BLUETOOTH_SCALE_COMMAND_CHANNEL` -- and one parameter covers the scan
+    // receiver too.
     // The three shot-log arms -- query, reply and unsolicited events -- come in as
     // `Option`s from the caller. They are `Some` when this build has the PIO card and
     // `None` otherwise, in which case the transceiver refuses shot-log requests outright
@@ -222,7 +330,7 @@ async fn esp_transceiver_task(esp_p: Esp32Peripherals, status_receiver: StatusSu
     // not "all nine arms are alive".
     watch(
         MONITOR.claim(CheckinId::EspTransceiver),
-        esp_transceiver_main::<_, _, NoopDispatcher, _, NoopRawMutex, _, _, _, _, _>(uart_tx, uart_rx, baudrate, status_receiver, configuration_receiver, routine_repository, command_sender, machine_definition, None, debug_command_sender, None, None, Some(bluetooth_scan_receiver), shot_log_query_sender, shot_log_reply_receiver, shot_log_event_receiver, Some(wifi_credentials_receiver), Some(wifi_provisioning_receiver), Some(shot_upload_config_receiver), Some(input_command_sender), Some(bond_store)),
+        esp_transceiver_main::<_, _, CommsDeviceDispatcher, _, SyncSendRawMutex, _, _, _, _, _>(uart_tx, uart_rx, baudrate, status_receiver, configuration_receiver, routine_repository, command_sender, machine_definition, Some(dispatcher), debug_command_sender, scale_command_receiver, None, Some(bluetooth_scan_receiver), shot_log_query_sender, shot_log_reply_receiver, shot_log_event_receiver, Some(wifi_credentials_receiver), Some(wifi_provisioning_receiver), Some(shot_upload_config_receiver), Some(input_command_sender), Some(bond_store)),
     ).await;
 }
 
@@ -338,6 +446,10 @@ struct Esp32Peripherals {
     rts_pin: Peri<'static, ()>,
 }
 
+// Gated with the Gravity, which is the only device this board puts on the Qwiic bus. The
+// GS3's copy is unconditional because its Qwiic bus also carries the RTC; here, a build
+// without the load cell has nothing to talk to and the whole bus goes with it.
+#[cfg(feature = "gravity")]
 #[variegated_board_cfg::board_cfg("qwiic_i2c_bus_peripherals")]
 struct QwiicI2cBusPeripherals {
     i2c: Peri<'static, ()>,
@@ -351,6 +463,7 @@ struct UsbDebugPeripherals {
 }
 
 type InternalBus = Mutex<NoopRawMutex, Spi<'static, InternalSpiBusPeripheralsSpi, spi::Async>>;
+#[cfg(feature = "gravity")]
 type QwiicI2CBus = Mutex<NoopRawMutex, i2c::I2c<'static, QwiicI2cBusPeripheralsI2C, i2c::Async>>;
 /// The repository, and the mutex the rest of the firmware knows it by.
 ///
@@ -359,10 +472,14 @@ type QwiicI2CBus = Mutex<NoopRawMutex, i2c::I2c<'static, QwiicI2cBusPeripheralsI
 /// Keeping the name is what lets the rotary UI, the display, the list menu and the
 /// transceiver task follow a change of implementation without being touched.
 type RoutineRepositoryType = SequentialStorageRoutineRepository<'static, NoopRawMutex, SettingsFlashType>;
-type RoutineRepository = Mutex<NoopRawMutex, RoutineRepositoryType>;
+// The outer mutex, not the inner one: `esp_transceiver_main` names this and the status and
+// configuration subscribers with a single raw-mutex parameter, so it moved with them -- see
+// the note on `COMMAND_CHANNEL`. The flash mutex inside is untouched and stays `NoopRawMutex`.
+type RoutineRepository = Mutex<SyncSendRawMutex, RoutineRepositoryType>;
 /// The schedule store, and the mutex the controller and the scheduler share it through.
 ///
-/// `NoopRawMutex` like everything else on this board: one executor, one core.
+/// The store's own flash mutex stays `NoopRawMutex` -- one executor, one core. The mutex the
+/// two share is `ScheduleStoreMutex` below, which moved with the controller's family.
 type ScheduleStoreType = SequentialStorageScheduleStore<'static, NoopRawMutex, SettingsFlashType>;
 /// Bluetooth pairing keys, in the settings range under a key of their own.
 ///
@@ -370,9 +487,12 @@ type ScheduleStoreType = SequentialStorageScheduleStore<'static, NoopRawMutex, S
 /// *association* and publishes it inside `Configuration`, but has no use for the keys. See
 /// the note on `bond_store` in `esp_transceiver_main`.
 type BondStoreType = variegated_controller_lib::settings::SequentialStorageSettingsStorage<'static, NoopRawMutex, SettingsFlashType, variegated_controller_types::bluetooth::BluetoothBonds>;
-type BondStoreMutex = Mutex<NoopRawMutex, BondStoreType>;
-type ScheduleStoreMutex = Mutex<NoopRawMutex, ScheduleStoreType>;
+// Outer mutex only, for `RoutineRepository`'s reason directly above.
+type BondStoreMutex = Mutex<SyncSendRawMutex, BondStoreType>;
+// Outer mutex only, for `RoutineRepository`'s reason above.
+type ScheduleStoreMutex = Mutex<SyncSendRawMutex, ScheduleStoreType>;
 type AdsMutex = Mutex<NoopRawMutex, ADS124S08<SpiDevice<'static, NoopRawMutex, Spi<'static, InternalSpiBusPeripheralsSpi, Async>, Output<'static>>, Input<'static>, Delay>>;
+#[cfg(feature = "gravity")]
 type GravityMutex = Mutex<NoopRawMutex, Gravity<I2cDevice<'static, NoopRawMutex, I2c<'static, QwiicI2cBusPeripheralsI2C, i2c::Async>>>>;
 /// The external SPI NOR chip, named once because four things now sit on it: the settings
 /// stores, the routine repository, the schedule store, and the flash mutex itself. The map of
@@ -381,19 +501,19 @@ type SettingsFlashType = W25q32jv<SpiDevice<'static, NoopRawMutex, Spi<'static, 
 type SettingsFlashMutex = Mutex<NoopRawMutex, SettingsFlashType>;
 /// Where `OptimizeRoutineStorage` goes, so the erase-and-rewrite does not run in the
 /// control loop. See `storage_task`.
-type StorageCommandChannel = Channel<NoopRawMutex, StorageCommand, 4>;
+type StorageCommandChannel = Channel<SyncSendRawMutex, StorageCommand, 4>;
 
 // Five consumers exist: the brew button, the rotary UI, the display, the ESP
 // transceiver, and the debug snapshot task. `subscriber()` is `.unwrap()`ed at every
 // call site, so running out is a boot panic rather than a degradation -- keep this
 // equal to the number of `status_channel.subscriber()` calls in `main_task`.
 const STATUS_RECEIVERS: usize = 5;
-type StatusChannel = PubSubChannel<NoopRawMutex, Status, 1, STATUS_RECEIVERS, 1>;
-type StatusSubscriber = Subscriber<'static, NoopRawMutex, Status, 1, STATUS_RECEIVERS, 1>;
+type StatusChannel = PubSubChannel<SyncSendRawMutex, Status, 1, STATUS_RECEIVERS, 1>;
+type StatusSubscriber = Subscriber<'static, SyncSendRawMutex, Status, 1, STATUS_RECEIVERS, 1>;
 
 const CONFIGURATION_RECEIVERS: usize = 4;
-type ConfigurationChannel = PubSubChannel<NoopRawMutex, Configuration, 1, CONFIGURATION_RECEIVERS, 1>;
-type ConfigurationSubscriber = Subscriber<'static, NoopRawMutex, Configuration, 1, CONFIGURATION_RECEIVERS, 1>;
+type ConfigurationChannel = PubSubChannel<SyncSendRawMutex, Configuration, 1, CONFIGURATION_RECEIVERS, 1>;
+type ConfigurationSubscriber = Subscriber<'static, SyncSendRawMutex, Configuration, 1, CONFIGURATION_RECEIVERS, 1>;
 
 /// Millilitres of water per flow-meter pulse, for this machine's meter.
 ///
@@ -520,6 +640,15 @@ variegated_checkin::define_checkins! {
         /// battery-backed RTC, so schedules cannot fire on a machine that boots offline.
         /// That row saying `Warning` on a machine with no network is correct, not a fault.
         Scheduler = 18 => 90_000,
+        /// The Bluetooth group scale. Purely event driven -- readings arrive on a channel
+        /// and connection state is told to it -- so there is no cadence to hold it to, and
+        /// a scale nobody has associated yet is silent rather than late.
+        ///
+        /// Claimed even in a `gravity` build, for `ShotLogStorage`'s reason above: the row
+        /// then reads `NotStarted` forever, and `CheckinId::COUNT` stays the same number in
+        /// both builds. `GravityDevice = 9` is claimed unconditionally for the same reason,
+        /// and the two are never both running.
+        BluetoothScale = 19 => _,
     }
 }
 
@@ -538,8 +667,10 @@ fn main() -> ! {
 }
 
 static SPI_BUS: StaticCell<InternalBus> = StaticCell::new();
+#[cfg(feature = "gravity")]
 static QWIIC_I2C_BUS: StaticCell<QwiicI2CBus> = StaticCell::new();
 static ADS: StaticCell<AdsMutex> = StaticCell::new();
+#[cfg(feature = "gravity")]
 static GRAVITY: StaticCell<GravityMutex> = StaticCell::new();
 static ROUTINE_REPOSITORY: StaticCell<RoutineRepository> = StaticCell::new();
 static SCHEDULE_STORE: StaticCell<ScheduleStoreMutex> = StaticCell::new();
@@ -561,45 +692,87 @@ static FLOW_SIGNAL: StaticCell<Watch<NoopRawMutex, SensorReading<FlowRateType>, 
 /// The flow meter's accumulated total, in millilitres since boot. Same pulse stream as
 /// `FLOW_SIGNAL` -- the counter derives both -- so the two share `ML_PER_PULSE`.
 static INPUT_VOLUME_SIGNAL: StaticCell<Watch<NoopRawMutex, SensorReading<InputVolumeType>, 3>> = StaticCell::new();
+#[cfg(feature = "gravity")]
 static GRAVITY_CONNECTED_SIGNAL: StaticCell<Signal<NoopRawMutex, bool>> = StaticCell::new();
+#[cfg(feature = "gravity")]
 static GRAVITY_STATUS_PROVIDER: StaticCell<GravityStatusProvider> = StaticCell::new();
+
+// The Bluetooth group scale's statics. Readings arrive on the update channel from the
+// dispatcher, connection state on the signal, and commands leave on the command channel.
+#[cfg(feature = "bluetooth-group-1-scale")]
+static BLUETOOTH_GROUP_1_SCALE_UPDATE_CHANNEL: StaticCell<Channel<CriticalSectionRawMutex, BluetoothScaleUpdate, 10>> = StaticCell::new();
+#[cfg(feature = "bluetooth-group-1-scale")]
+static BLUETOOTH_GROUP_1_SCALE_CONNECTED_SIGNAL: StaticCell<Signal<NoopRawMutex, bool>> = StaticCell::new();
+#[cfg(feature = "bluetooth-group-1-scale")]
+static BLUETOOTH_GROUP_1_SCALE_STATUS_PROVIDER: StaticCell<BluetoothScaleStatusProvider<'static>> = StaticCell::new();
+/// Tare and timer commands: the controller sends here and `esp_transceiver_main` drains it.
+///
+/// `SyncSendRawMutex` rather than this board's usual `NoopRawMutex`, and not because the two
+/// ends are on different cores -- they are not. `ScaleController` is an `#[async_trait]`, so
+/// every method's future is boxed as `dyn Future + Send`, and that makes
+/// `BluetoothScaleController` require `M: RawMutex + Sync`, which `NoopRawMutex` is not.
+/// `esp_transceiver_main` has one raw-mutex parameter covering this receiver and the scan
+/// receiver together, so `BLUETOOTH_SCAN_CHANNEL` below had to follow it here.
+#[cfg(feature = "bluetooth-group-1-scale")]
+static BLUETOOTH_SCALE_COMMAND_CHANNEL: StaticCell<Channel<SyncSendRawMutex, (variegated_controller_types::PeripheralId, variegated_controller_types::ScaleOp), 4>> = StaticCell::new();
 static MECHANISM_MUTEX: StaticCell<Mutex<CriticalSectionRawMutex, SingleBoilerMechanism>> = StaticCell::new();
-static COMMAND_CHANNEL: StaticCell<Channel<NoopRawMutex, MachineCommand, 10>> = StaticCell::new();
+/// The controller's command queue, and with it the raw mutex every other channel the
+/// controller or the transceiver touches has to use.
+///
+/// `SyncSendRawMutex` rather than the `NoopRawMutex` this board used everywhere else, and
+/// the reason is one link in a chain rather than anything about cores. `ScaleController` is
+/// an `#[async_trait]`, so every method's future is boxed as `dyn Future + Send`; that makes
+/// `BluetoothScaleController` require `M: RawMutex + Sync`, which `NoopRawMutex` -- a
+/// `PhantomData<*mut ()>` by construction -- is not. `esp_transceiver_main` then takes a
+/// *single* raw-mutex parameter covering the scale-command receiver alongside the scan,
+/// shot-log, Wi-Fi and shot-upload arms, and `SingleBoilerSingleGroupController` takes one
+/// covering this channel alongside the scan and provisioning senders. So the whole family
+/// moves together or not at all.
+///
+/// The cost is real but small: an `AtomicRawMutex` where an uncontended no-op used to be, on
+/// a board with one core and one executor. The GS3 has been on `SyncSendRawMutex` throughout
+/// for its own reason -- it is genuinely dual-core -- so this also stops the two firmwares
+/// disagreeing about a detail neither has a machine-specific reason to differ on.
+static COMMAND_CHANNEL: StaticCell<Channel<SyncSendRawMutex, MachineCommand, 10>> = StaticCell::new();
 /// Accepted Bluetooth scan requests, carrying the duration in milliseconds. The
 /// controller sends and the transceiver drains; both live on this board's single
-/// executor, so `NoopRawMutex` matches `COMMAND_CHANNEL` above.
-static BLUETOOTH_SCAN_CHANNEL: StaticCell<Channel<NoopRawMutex, u16, 2>> = StaticCell::new();
+/// executor, so nothing here needs a cross-core mutex on its own account.
+///
+/// `SyncSendRawMutex` because it shares both of the raw-mutex parameters that decided
+/// `COMMAND_CHANNEL`; see the note there.
+static BLUETOOTH_SCAN_CHANNEL: StaticCell<Channel<SyncSendRawMutex, u16, 2>> = StaticCell::new();
 static BOND_STORE: StaticCell<BondStoreMutex> = StaticCell::new();
 /// Accepted provisioning-window requests, carrying the duration in milliseconds; zero
 /// means close. One channel for both, so a close cannot overtake the open it cancels.
-static WIFI_PROVISIONING_CHANNEL: StaticCell<Channel<NoopRawMutex, u32, 2>> = StaticCell::new();
+static WIFI_PROVISIONING_CHANNEL: StaticCell<Channel<SyncSendRawMutex, u32, 2>> = StaticCell::new();
 /// UI commands from a Bluetooth input device, filled by the transceiver and drained by
-/// `RotaryController`. Both are on this board's single executor, so `NoopRawMutex` matches
-/// the channels above.
+/// `RotaryController`. Both are on this board's single executor, so nothing here needs a
+/// cross-core mutex on its own account -- but this is one of the transceiver's `SM` arms, so
+/// it shares the mutex `COMMAND_CHANNEL` explains.
 ///
-/// A `StaticCell` rather than a plain `static`, unlike the GS3's channel of the same name:
-/// `NoopRawMutex` is not `Sync`, so a `Channel` using it cannot be a `static` at all. That
-/// is the whole reason every channel above is one too.
+/// A `StaticCell` rather than a plain `static`, unlike the GS3's channel of the same name.
+/// That was forced while this was a `NoopRawMutex`, which is not `Sync` and so cannot back a
+/// `static` at all; it is now merely how this file does it.
 ///
 /// Depth 4 because the sampler on the far side already collapses a turn into one message,
 /// so what arrives here is a few deliberate gestures rather than a report stream.
-static INPUT_COMMAND_CHANNEL: StaticCell<Channel<NoopRawMutex, InputCommand, 4>> =
+static INPUT_COMMAND_CHANNEL: StaticCell<Channel<SyncSendRawMutex, InputCommand, 4>> =
     StaticCell::new();
 /// The credentials the controller last loaded or stored, for the transceiver to put on the
 /// link. A `Watch` because only the latest value matters.
-static WIFI_CREDENTIALS_WATCH: StaticCell<Watch<NoopRawMutex, StoredWifiCredentials, 2>> = StaticCell::new();
-static SHOT_UPLOAD_CONFIG_WATCH: StaticCell<Watch<NoopRawMutex, ShotUploadConfig, 2>> = StaticCell::new();
+static WIFI_CREDENTIALS_WATCH: StaticCell<Watch<SyncSendRawMutex, StoredWifiCredentials, 2>> = StaticCell::new();
+static SHOT_UPLOAD_CONFIG_WATCH: StaticCell<Watch<SyncSendRawMutex, ShotUploadConfig, 2>> = StaticCell::new();
 /// When the controller last handled an Improv `IdentifyMachine`, for the display to flash on.
 ///
 /// A `Watch` because only the latest request matters: a second Identify arriving mid-flash
 /// should extend it, not queue behind it.
 ///
-/// A `StaticCell` rather than the plain `static` the dual boiler uses, because `NoopRawMutex`
-/// is not `Sync` and so cannot back a `static` at all. That is the correct mutex here -- this
-/// board has one executor, and both ends of this watch are reached from the same function --
-/// but it means the deferred initialisation is forced rather than chosen. Sized `2` to match
-/// the dual boiler, though only one receiver is ever taken.
-static IDENTIFY_WATCH: StaticCell<Watch<NoopRawMutex, embassy_time::Instant, 2>> = StaticCell::new();
+/// A `StaticCell` rather than the plain `static` the dual boiler uses, kept from when this
+/// was a `NoopRawMutex` that could not back a `static` at all. It shares the controller's
+/// raw mutex -- see the note on `COMMAND_CHANNEL` -- so it could now be a plain `static`;
+/// leaving the deferred initialisation alone keeps this line out of a diff about scales.
+/// Sized `2` to match the dual boiler, though only one receiver is ever taken.
+static IDENTIFY_WATCH: StaticCell<Watch<SyncSendRawMutex, embassy_time::Instant, 2>> = StaticCell::new();
 /// Raised by `AppDebugOp::ClearWifiCredentials`, drained by the controller.
 ///
 /// A plain `static` rather than a `StaticCell`, unlike its neighbours: `Signal::new` is
@@ -620,17 +793,17 @@ static CLEAR_WIFI_CREDENTIALS_REQUEST: Signal<CriticalSectionRawMutex, ()> = Sig
 /// second outstanding request would be answerable only by guessing. Depth 2 on the events,
 /// which is one `Stored` and one `Deleted`.
 #[cfg(feature = "sd-card-pio-spi")]
-static SHOT_LOG_CHANNEL: StaticCell<Channel<NoopRawMutex, variegated_controller_types::ShotLog, 2>> =
+static SHOT_LOG_CHANNEL: StaticCell<Channel<SyncSendRawMutex, variegated_controller_types::ShotLog, 2>> =
     StaticCell::new();
 #[cfg(feature = "sd-card-pio-spi")]
-static SHOT_LOG_QUERY_CHANNEL: StaticCell<Channel<NoopRawMutex, ShotLogQuery, 1>> =
+static SHOT_LOG_QUERY_CHANNEL: StaticCell<Channel<SyncSendRawMutex, ShotLogQuery, 1>> =
     StaticCell::new();
 #[cfg(feature = "sd-card-pio-spi")]
-static SHOT_LOG_REPLY_CHANNEL: StaticCell<Channel<NoopRawMutex, ShotLogReply, 1>> =
+static SHOT_LOG_REPLY_CHANNEL: StaticCell<Channel<SyncSendRawMutex, ShotLogReply, 1>> =
     StaticCell::new();
 #[cfg(feature = "sd-card-pio-spi")]
 static SHOT_LOG_EVENT_CHANNEL: StaticCell<
-    Channel<NoopRawMutex, variegated_controller_types::ShotLogEvent, 2>,
+    Channel<SyncSendRawMutex, variegated_controller_types::ShotLogEvent, 2>,
 > = StaticCell::new();
 /// Whether a card is currently seated, for `Status::sd_card_present`.
 ///
@@ -673,7 +846,13 @@ const SD_LIST_SHOTS_LIMIT: u16 = 16;
 static STATUS_CHANNEL: StaticCell<StatusChannel> = StaticCell::new();
 static CONFIGURATION_CHANNEL: StaticCell<ConfigurationChannel> = StaticCell::new();
 static UI_STATUS_CHANNEL: StaticCell<Channel<NoopRawMutex, UIStatus, 10>> = StaticCell::new();
+#[cfg(feature = "gravity")]
 static GRAVITY_COMMAND_CHANNEL: StaticCell<Channel<CriticalSectionRawMutex, gravity::GravityCommand, 3>> = StaticCell::new();
+/// Where comms-fed readings are routed. Unconditional, so the transceiver task has one
+/// signature in every build: a `gravity` build constructs it with both arms `None`, which
+/// drops everything the comms processor forwards -- exactly what this board did before, when
+/// it named `NoopDispatcher` for the same purpose.
+static EXTERNAL_DEVICE_DISPATCHER: StaticCell<CommsDeviceDispatcher> = StaticCell::new();
 // Debug commands injected over the inter-processor link *and* over USB CDC.
 // `CriticalSectionRawMutex` rather than this example's usual `NoopRawMutex`, because
 // the type is fixed by `variegated_debug::usb_cdc::CommandSink`, which is shared by
@@ -728,20 +907,32 @@ async fn main_task(spawner: Spawner) -> ! {
     // SAFETY: once, at boot, before any task runs and before the first allocation.
     unsafe { HEAP.init(region.address, region.size) }
 
+    #[cfg(feature = "gravity")]
     let i2c_p = qwiic_i2c_bus_peripherals!(p);
-    let i2c_bus = embassy_rp::i2c::I2c::new_async(i2c_p.i2c, i2c_p.scl_pin, i2c_p.sda_pin, Irqs, i2c::Config::default());
+    #[cfg(feature = "gravity")]
+    let i2c_bus = embassy_rp::i2c::I2c::new_async(i2c_p.i2c, i2c_p.scl_pin, i2c_p.sda_pin, QwiicIrqs, i2c::Config::default());
+    #[cfg(feature = "gravity")]
     let i2c_bus = QWIIC_I2C_BUS.init(Mutex::new(i2c_bus));
 
+    // Ungated, both of them: these are the *group's* watches, not any one scale's. Whichever
+    // scale this build has publishes into them, and the controller reads them either way.
     let output_weight_sig: &'static Watch<_, _, 3> = OUTPUT_WEIGHT_SIGNAL.init(Watch::new());
     let output_flow_sig: &'static Watch<_, _, 3> = OUTPUT_FLOW_SIGNAL.init(Watch::new());
+
+    #[cfg(feature = "gravity")]
     let gravity_connected_sig: &'static Signal<NoopRawMutex, bool> = GRAVITY_CONNECTED_SIGNAL.init(Signal::new());
+    #[cfg(feature = "gravity")]
     let gravity_command_channel: &'static Channel<_, _, 3> = GRAVITY_COMMAND_CHANNEL.init(Channel::new());
 
     // Always create the gravity device - it will handle connection retries internally
+    #[cfg(feature = "gravity")]
     let i2c_dev = I2cDevice::new(i2c_bus);
+    #[cfg(feature = "gravity")]
     let gravity = Gravity::new(i2c_dev, None);
+    #[cfg(feature = "gravity")]
     let gravity_mutex = GRAVITY.init(Mutex::new(gravity));
-    
+
+    #[cfg(feature = "gravity")]
     let mut gravity_device = Some(GravityDevice::new(
         gravity_mutex,
         GravityChannel::Ch1,
@@ -755,11 +946,50 @@ async fn main_task(spawner: Spawner) -> ! {
     .with_connected_signal(gravity_connected_sig)
     .with_checkin(MONITOR.claim(CheckinId::GravityDevice)));
 
+    #[cfg(feature = "gravity")]
     info!("Gravity sensor initialized - will attempt connection with retry");
 
+    // The Bluetooth group scale. It owns nothing and polls nothing: readings arrive on the
+    // update channel from `CommsDeviceDispatcher`, and connection state is told to it.
+    #[cfg(feature = "bluetooth-group-1-scale")]
+    let bluetooth_group_1_scale_update_channel: &'static Channel<CriticalSectionRawMutex, BluetoothScaleUpdate, 10> =
+        BLUETOOTH_GROUP_1_SCALE_UPDATE_CHANNEL.init(Channel::new());
+    #[cfg(feature = "bluetooth-group-1-scale")]
+    let bluetooth_group_1_scale_connected_sig: &'static Signal<NoopRawMutex, bool> =
+        BLUETOOTH_GROUP_1_SCALE_CONNECTED_SIGNAL.init(Signal::new());
+    #[cfg(feature = "bluetooth-group-1-scale")]
+    let bluetooth_scale_command_channel: &'static Channel<_, _, 4> =
+        BLUETOOTH_SCALE_COMMAND_CHANNEL.init(Channel::new());
+
+    #[cfg(feature = "bluetooth-group-1-scale")]
+    let mut bluetooth_group_1_scale = Some(
+        BluetoothScale::new(
+            BLUETOOTH_GROUP_1_SCALE_PERIPHERAL_ID,
+            bluetooth_group_1_scale_update_channel.receiver(),
+            Some(output_weight_sig.sender()),
+            Some(output_flow_sig.sender()),
+        )
+        .with_connected_signal(bluetooth_group_1_scale_connected_sig),
+    );
+
+    #[cfg(feature = "bluetooth-group-1-scale")]
+    info!("Bluetooth group scale initialized - waiting for comms processor");
+
+    // Which scale drives the group. The `compile_error!` at the top of this file rules out
+    // the both-features case, so these three arms are exhaustive.
+    #[cfg(feature = "bluetooth-group-1-scale")]
+    let scale_controller: Option<Box<dyn ScaleController>> = Some(Box::new(BluetoothScaleController::new(
+        BLUETOOTH_GROUP_1_SCALE_PERIPHERAL_ID,
+        bluetooth_scale_command_channel.sender(),
+    )));
+
+    #[cfg(all(feature = "gravity", not(feature = "bluetooth-group-1-scale")))]
     let scale_controller: Option<Box<dyn ScaleController>> = Some(Box::new(GravityController::new(
         gravity_command_channel.sender()
     )));
+
+    #[cfg(not(any(feature = "gravity", feature = "bluetooth-group-1-scale")))]
+    let scale_controller: Option<Box<dyn ScaleController>> = None;
 
     /*let mut mcp9600 = MCP9600::new(i2c_dev, DeviceAddr::AD0);
 
@@ -998,9 +1228,23 @@ async fn main_task(spawner: Spawner) -> ! {
     );
 
     // Create peripheral registry and register peripherals
+    #[allow(unused_mut)]
     let mut peripheral_registry = PeripheralRegistry::new();
-    let gravity_status_provider = GRAVITY_STATUS_PROVIDER.init(GravityStatusProvider::new(GRAVITY_PERIPHERAL_ID, gravity_connected_sig));
-    peripheral_registry.register(gravity_status_provider);
+    #[cfg(feature = "gravity")]
+    {
+        let gravity_status_provider = GRAVITY_STATUS_PROVIDER.init(GravityStatusProvider::new(GRAVITY_PERIPHERAL_ID, gravity_connected_sig));
+        peripheral_registry.register(gravity_status_provider);
+    }
+    #[cfg(feature = "bluetooth-group-1-scale")]
+    {
+        let bluetooth_group_1_scale_status_provider = BLUETOOTH_GROUP_1_SCALE_STATUS_PROVIDER.init(
+            BluetoothScaleStatusProvider::new(
+                BLUETOOTH_GROUP_1_SCALE_PERIPHERAL_ID,
+                bluetooth_group_1_scale_connected_sig,
+            ),
+        );
+        peripheral_registry.register(bluetooth_group_1_scale_status_provider);
+    }
 
     let command_channel: &'static Channel<_, _, 10> = COMMAND_CHANNEL.init(Channel::new());
     let status_channel: &'static StatusChannel = STATUS_CHANNEL.init(PubSubChannel::new());
@@ -1131,6 +1375,7 @@ async fn main_task(spawner: Spawner) -> ! {
     let _ = machine_definition.add_group(0, group_def);
 
     // Add Gravity scale peripheral if present
+    #[cfg(feature = "gravity")]
     if group.scale_controller.is_some() {
         let mut scale_capabilities = heapless::Vec::new();
         let _ = scale_capabilities.push(SensorCapability::Weight);
@@ -1148,6 +1393,40 @@ async fn main_task(spawner: Spawner) -> ! {
             support_timer: false,
         };
         let _ = machine_definition.add_peripheral(GRAVITY_PERIPHERAL_ID, scale_def);
+    }
+
+    // The Bluetooth scale under the group.
+    //
+    // Declared whenever the feature is on, rather than on `scale_controller.is_some()` as the
+    // Gravity above is: that test asks whether a *device* exists, and this one never does
+    // until a user associates a scale to it. Declaring the role is what puts it in the
+    // association UI's picker, which is the only place an association can be made -- the
+    // picker is `MachineDefinition.peripherals` filtered on `via_comms_mcu`, and a role that
+    // is not there cannot be chosen. Same reasoning as the input device below.
+    #[cfg(feature = "bluetooth-group-1-scale")]
+    {
+        let mut scale_capabilities = heapless::Vec::new();
+        let _ = scale_capabilities.push(SensorCapability::Weight);
+
+        let scale_def = PeripheralDefinition {
+            peripheral_type: PeripheralType::Scale,
+            // "Group", not the GS3's "Group 1": this machine has one.
+            location: heapless::String::try_from("Group").unwrap(),
+            capabilities: scale_capabilities,
+            // No calibration: neither Bluetooth protocol has a zero or reference-weight
+            // command, so `BluetoothScaleController::get_capabilities` reports false for
+            // both and this has to agree.
+            support_calibration: false,
+            // The scale's radio, GATT client and vendor protocol all live on the comms
+            // processor; this side only ever sees decoded readings. **This field is what
+            // makes the role appear in the association picker.**
+            via_comms_mcu: true,
+            // Unlike calibration, both Bluetooth protocols do drive a timer, and
+            // `BluetoothScaleController::get_capabilities` reports `timer: true`. This has
+            // to agree with it for the same reason `support_calibration` does.
+            support_timer: true,
+        };
+        let _ = machine_definition.add_peripheral(BLUETOOTH_GROUP_1_SCALE_PERIPHERAL_ID, scale_def);
     }
 
     // The Bluetooth input device -- a dial that drives the menus.
@@ -1235,9 +1514,9 @@ async fn main_task(spawner: Spawner) -> ! {
     );
     #[cfg(not(feature = "sd-card-pio-spi"))]
     let (shot_log_sender, sd_card_present, shot_log_query_sender): (
-        Option<embassy_sync::channel::Sender<'static, NoopRawMutex, variegated_controller_types::ShotLog, 2>>,
+        Option<embassy_sync::channel::Sender<'static, SyncSendRawMutex, variegated_controller_types::ShotLog, 2>>,
         Option<&'static core::sync::atomic::AtomicBool>,
-        Option<embassy_sync::channel::Sender<'static, NoopRawMutex, ShotLogQuery, 1>>,
+        Option<embassy_sync::channel::Sender<'static, SyncSendRawMutex, ShotLogQuery, 1>>,
     ) = (None, None, None);
 
     // Started here rather than next to `embassy_rp::init`, deliberately: everything
@@ -1406,7 +1685,38 @@ async fn main_task(spawner: Spawner) -> ! {
     #[cfg(not(feature = "sd-card-pio-spi"))]
     let (sd_query_sender, sd_reply_receiver, sd_event_receiver) = (None, None, None);
 
-    spawner.spawn(esp_transceiver_task(esp_p, status_channel.subscriber().unwrap(), configuration_channel.subscriber().unwrap(), routine_repository_ref, command_channel.sender(), machine_definition.clone(), debug_command_sender, bluetooth_scan_channel.receiver(), wifi_credentials_watch.receiver().expect("the credentials watch is sized for this receiver"), wifi_provisioning_channel.receiver(), shot_upload_config_watch.receiver().expect("the upload config watch is sized for this receiver"), sd_query_sender, sd_reply_receiver, sd_event_receiver, input_command_channel.sender(), bond_store_ref).unwrap());
+    // Both arms of the dispatcher are decided here rather than by a `#[cfg]` on the task's
+    // signature, so the transceiver is spawned the same way in every configuration. A
+    // `gravity` build gets a dispatcher with nothing in it, which drops what the comms
+    // processor forwards -- correct, because that build's scale is on I2C.
+    let external_device_dispatcher: &'static CommsDeviceDispatcher = EXTERNAL_DEVICE_DISPATCHER.init(CommsDeviceDispatcher {
+        #[cfg(feature = "bluetooth-group-1-scale")]
+        scale: Some((
+            BLUETOOTH_GROUP_1_SCALE_PERIPHERAL_ID,
+            bluetooth_group_1_scale_update_channel.sender(),
+        )),
+        #[cfg(not(feature = "bluetooth-group-1-scale"))]
+        scale: None,
+        // The Belka Portal is the GS3's; this machine has no brew sensor on the link.
+        brew_sensor: None,
+    });
+
+    #[cfg(feature = "bluetooth-group-1-scale")]
+    let scale_command_receiver = Some(bluetooth_scale_command_channel.receiver());
+    #[cfg(not(feature = "bluetooth-group-1-scale"))]
+    let scale_command_receiver = None;
+
+    let comms_peripherals = CommsPeripheralLink {
+        dispatcher: external_device_dispatcher,
+        scale_command_receiver,
+    };
+    let shot_log = ShotLogLink {
+        query_sender: sd_query_sender,
+        reply_receiver: sd_reply_receiver,
+        event_receiver: sd_event_receiver,
+    };
+
+    spawner.spawn(esp_transceiver_task(esp_p, status_channel.subscriber().unwrap(), configuration_channel.subscriber().unwrap(), routine_repository_ref, command_channel.sender(), machine_definition.clone(), debug_command_sender, comms_peripherals, bluetooth_scan_channel.receiver(), wifi_credentials_watch.receiver().expect("the credentials watch is sized for this receiver"), wifi_provisioning_channel.receiver(), shot_upload_config_watch.receiver().expect("the upload config watch is sized for this receiver"), shot_log, input_command_channel.sender(), bond_store_ref).unwrap());
 
     #[cfg(feature = "sd-card-pio-spi")]
     spawner.spawn(
@@ -1481,12 +1791,24 @@ async fn main_task(spawner: Spawner) -> ! {
             Box::pin(scheduler),
         ];
 
+    #[cfg(feature = "gravity")]
     if let Some(ref mut g) = gravity_device {
         // Not wrapped: the device reports for itself, and here that matters more than
         // elsewhere -- a disconnected scale backs off to a 30 s reconnect, so poll-liveness
         // alone would read as a row that has gone quiet, which is exactly what a wedged one
         // looks like.
         futures.push(Box::pin(g.task()));
+    }
+
+    #[cfg(feature = "bluetooth-group-1-scale")]
+    if let Some(ref mut s) = bluetooth_group_1_scale {
+        // Wrapped, unlike the Gravity above: this device polls nothing and reports nothing of
+        // its own, so the only liveness there is to observe is that its channel is being
+        // drained.
+        futures.push(Box::pin(watch(
+            MONITOR.claim(CheckinId::BluetoothScale),
+            s.task(),
+        )));
     }
 
     join_all(futures).await;
@@ -1590,14 +1912,14 @@ fn publish_snapshot(_psram_heap: bool) {
 #[embassy_executor::task]
 async fn debug_command_task(
     receiver: embassy_sync::channel::Receiver<'static, CriticalSectionRawMutex, DebugCommand, 4>,
-    command_sender: embassy_sync::channel::Sender<'static, NoopRawMutex, MachineCommand, 10>,
+    command_sender: embassy_sync::channel::Sender<'static, SyncSendRawMutex, MachineCommand, 10>,
     psram_heap: bool,
     // Passed rather than reached for as a `static`, unlike `SD_MAINTENANCE_REQUEST` beside
     // it: the shot-log channels are on `NoopRawMutex`, which is not `Sync`, so they cannot
     // be `static`s at all. `None` in a build with no card.
     #[cfg_attr(not(feature = "sd-card-pio-spi"), allow(unused_variables))]
     shot_log_query_sender: Option<
-        embassy_sync::channel::Sender<'static, NoopRawMutex, ShotLogQuery, 1>,
+        embassy_sync::channel::Sender<'static, SyncSendRawMutex, ShotLogQuery, 1>,
     >,
 ) {
     // A handle rather than a `watch` wrapper: the loop body is right here, so it can report
@@ -1726,7 +2048,7 @@ async fn debug_command_task(
 /// silence would be the worst way to find out.
 #[embassy_executor::task]
 async fn storage_task(
-    storage_command_receiver: embassy_sync::channel::Receiver<'static, NoopRawMutex, StorageCommand, 4>,
+    storage_command_receiver: embassy_sync::channel::Receiver<'static, SyncSendRawMutex, StorageCommand, 4>,
     routine_repository: &'static RoutineRepository,
     schedule_store: &'static ScheduleStoreMutex,
 ) {
@@ -1900,16 +2222,16 @@ async fn ensure_card_ready(
 async fn shot_log_storage_task(
     shot_log_receiver: embassy_sync::channel::Receiver<
         'static,
-        NoopRawMutex,
+        SyncSendRawMutex,
         variegated_controller_types::ShotLog,
         2,
     >,
-    query_receiver: embassy_sync::channel::Receiver<'static, NoopRawMutex, ShotLogQuery, 1>,
-    reply_sender: embassy_sync::channel::Sender<'static, NoopRawMutex, ShotLogReply, 1>,
-    reply_receiver: embassy_sync::channel::Receiver<'static, NoopRawMutex, ShotLogReply, 1>,
+    query_receiver: embassy_sync::channel::Receiver<'static, SyncSendRawMutex, ShotLogQuery, 1>,
+    reply_sender: embassy_sync::channel::Sender<'static, SyncSendRawMutex, ShotLogReply, 1>,
+    reply_receiver: embassy_sync::channel::Receiver<'static, SyncSendRawMutex, ShotLogReply, 1>,
     event_sender: embassy_sync::channel::Sender<
         'static,
-        NoopRawMutex,
+        SyncSendRawMutex,
         variegated_controller_types::ShotLogEvent,
         2,
     >,

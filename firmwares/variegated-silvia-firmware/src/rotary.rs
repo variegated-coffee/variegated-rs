@@ -3,6 +3,8 @@ use embassy_futures::select::{select, select4, Either, Either4};
 use embassy_rp::peripherals::PIO0;
 use embassy_rp::pio_programs::rotary_encoder::{Direction, PioEncoder};
 use embassy_sync::blocking_mutex::raw::NoopRawMutex;
+// The controller's channel family; see the note on `COMMAND_CHANNEL` in `main.rs`.
+use variegated_hal::SyncSendRawMutex;
 use embassy_sync::channel::Sender;
 use embassy_time::Timer;
 use embedded_hal::digital::InputPin;
@@ -346,7 +348,7 @@ pub(crate) struct RotaryController<'a, C, const N: usize> where
     rotary: PioEncoder<'a, PIO0, 0>,
     button: C,
     /// UI commands from a Bluetooth input device the comms processor owns.
-    input_receiver: embassy_sync::channel::Receiver<'a, NoopRawMutex, InputCommand, 4>,
+    input_receiver: embassy_sync::channel::Receiver<'a, SyncSendRawMutex, InputCommand, 4>,
     /// Injected rotation not yet acted on, signed; positive is clockwise.
     ///
     /// A count rather than a queue of events because one `Increment` can carry up to 255
@@ -356,7 +358,7 @@ pub(crate) struct RotaryController<'a, C, const N: usize> where
     pending_rotation: i32,
     /// Injected presses not yet acted on.
     pending_presses: u8,
-    command_sender: Sender<'a, NoopRawMutex, MachineCommand, N>,
+    command_sender: Sender<'a, SyncSendRawMutex, MachineCommand, N>,
     ui_status_sender: Sender<'a, NoopRawMutex, UIStatus, N>,
     status: UIStatus,
     routine_repository: &'static RoutineRepository,
@@ -374,12 +376,12 @@ where
     pub fn new(
         rotary: PioEncoder<'a, PIO0, 0>,
         button: C,
-        command_sender: Sender<'a, NoopRawMutex, MachineCommand, N>,
+        command_sender: Sender<'a, SyncSendRawMutex, MachineCommand, N>,
         ui_status_sender: Sender<'a, NoopRawMutex, UIStatus, N>,
         routine_repository: &'static RoutineRepository,
         status_receiver: StatusSubscriber,
         configuration_receiver: ConfigurationSubscriber,
-        input_receiver: embassy_sync::channel::Receiver<'a, NoopRawMutex, InputCommand, 4>,
+        input_receiver: embassy_sync::channel::Receiver<'a, SyncSendRawMutex, InputCommand, 4>,
     ) -> Self {
         let status = UIStatus::default();
 

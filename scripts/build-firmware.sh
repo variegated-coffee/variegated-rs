@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Build the four RP2350 firmware configurations that gate this branch and report the
+# Build the RP2350 firmware configurations that gate this branch and report the
 # warning/error counts for each.
 #
-# **The contract is zero warnings and zero errors in all four**, not a high-water mark.
+# **The contract is zero warnings and zero errors in all of them**, not a high-water mark.
 # See "Zero warnings is part of the definition of done" in CLAUDE.md: any non-zero number
 # below is a regression, in this repo or in a dependency, and is to be found rather than
 # recorded here. When one rises, find out whose it is before anything else --
@@ -76,10 +76,20 @@ run gs3_optional_peripherals -p variegated-gs3-firmware --features=character-dis
 # that reaches every `#[cfg(not(feature = "sd-card-pio-spi"))]` twin: the three `None`s the
 # controller gets, the transceiver's three parked arms, and the debug ops that answer "this
 # build has no SD storage". It caught a real dead-code warning on the first pass.
-run silvia_no_sd -p variegated-silvia-firmware --no-default-features --features=rp235xb,gravity
-# Not covered here: the GS3's `gravity` feature. It is mutually exclusive with the default
-# `bluetooth-group-1-scale`, so it needs `--no-default-features` and the rest of the set
-# spelled out by hand rather than riding along with the line above. That is a hole in the
-# gate, and those paths will rot until something builds them.
+#
+# It now carries a second job. `gravity` left the Silvia's default set when
+# `bluetooth-group-1-scale` replaced it, so this is the only build that compiles the I2C load
+# cell, its Qwiic bus and that bus's interrupt struct -- and the only one that reaches the
+# `not(gravity)` twins, since it is the counterpart to every other line here.
+run silvia_no_sd_gravity -p variegated-silvia-firmware --no-default-features --features=rp235xb,gravity
+# The GS3's `gravity`. Mutually exclusive with the default `bluetooth-group-1-scale`, so it
+# needs `--no-default-features` and the rest of the set spelled out by hand.
+#
+# This was a documented hole in the gate, and it had already done what holes do: the feature's
+# `PeripheralDefinition` was missing `support_timer`, so `--features gravity` had stopped
+# compiling at all, and nothing noticed because nothing built it. Both machines' Gravity paths
+# are now covered.
+run gs3_gravity -p variegated-gs3-firmware --no-default-features \
+    --features=rp235xb,tft-display,gear-pump,belka,sd-card-storage,pwm-leds,gravity
 
 exit $RC

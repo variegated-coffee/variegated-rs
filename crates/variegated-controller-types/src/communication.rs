@@ -15,6 +15,38 @@ pub struct ExternalPeripheralSensorReading {
     pub value: f32,
 }
 
+/// What one comms-fed device's update channel carries.
+///
+/// Two of these exist -- this one and [`BelkaUpdate`] -- with identical shapes and
+/// different meanings, which is deliberate: the channel's type is what says which device a
+/// sender is wired to, so the two cannot be crossed by accident.
+///
+/// Not a wire type. It never leaves the application processor: the comms processor sends a
+/// bare [`ExternalPeripheralSensorReading`], and
+/// `variegated_controller_lib::external_sensor_dispatcher` decides which of these channels
+/// it belongs in. It lives here rather than beside the device it feeds because that
+/// dispatcher is the one thing that has to name *both*, and it must stay host-testable --
+/// `variegated-hal`, where both of these used to live, hangs off `variegated-controller-lib`'s
+/// `hardware` feature, which the host test configuration turns off.
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[derive(Clone, Debug)]
+pub enum BluetoothScaleUpdate {
+    /// A sensor reading from the scale
+    Reading(ExternalPeripheralSensorReading),
+    /// Connection status changed
+    ConnectionChanged(bool),
+}
+
+/// The same, for the Belka Portal. See [`BluetoothScaleUpdate`].
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+#[derive(Clone, Debug)]
+pub enum BelkaUpdate {
+    /// A sensor reading from the Portal
+    Reading(ExternalPeripheralSensorReading),
+    /// Connection status changed
+    ConnectionChanged(bool),
+}
+
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 #[cfg_attr(feature = "schema", derive(variegated_postcard_schema::PostcardSchema))]
 // `PartialEq` is needed because `Status` reaches this type and `Status` now travels

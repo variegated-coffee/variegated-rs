@@ -1,5 +1,4 @@
 use core::cell::Cell;
-use defmt::Format;
 use variegated_log::{log_info, log_warn};
 use variegated_controller_types::debug::{name, DebugEvent};
 use embassy_sync::blocking_mutex::raw::{NoopRawMutex, RawMutex};
@@ -7,8 +6,7 @@ use embassy_sync::channel::Receiver;
 use embassy_sync::signal::Signal;
 use embassy_sync::watch::Sender as WatchSender;
 use variegated_controller_types::{
-    ECType, ExternalPeripheralSensorReading, PeripheralId, PeripheralStatusProvider,
-    PeripheralType, TemperatureType,
+    ECType, PeripheralId, PeripheralStatusProvider, PeripheralType, TemperatureType,
 };
 
 use crate::{SensorReading, WithTask};
@@ -22,14 +20,11 @@ pub const BELKA_ENDPOINT_TEMPERATURE: u8 = 1;
 /// Belka Portal endpoint for Battery level (currently ignored)
 pub const BELKA_ENDPOINT_BATTERY: u8 = 2;
 
-/// Message type for Belka device updates from comms layer
-#[derive(Clone, Debug, Format)]
-pub enum BelkaUpdate {
-    /// A sensor reading from the Portal
-    Reading(ExternalPeripheralSensorReading),
-    /// Connection status changed
-    ConnectionChanged(bool),
-}
+/// Message type for Belka device updates from comms layer.
+///
+/// Defined in `variegated-controller-types` and re-exported here, where its consumers are.
+/// See the note on [`variegated_controller_types::BluetoothScaleUpdate`] for why it moved.
+pub use variegated_controller_types::BelkaUpdate;
 
 /// The Belka Portal device - runs as an async task, receives updates from comms
 pub struct BelkaDevice<'a, M: RawMutex, const N: usize, const UPDATE_CHAN_SIZE: usize> {

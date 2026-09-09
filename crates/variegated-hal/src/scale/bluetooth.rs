@@ -2,7 +2,9 @@
 //!
 //! This is the scale counterpart to [`crate::external_sensor::belka`]: the radio, the
 //! GATT client and the vendor protocol all live on the comms processor, and what
-//! arrives here is an already-decoded [`ExternalPeripheralSensorReading`] in grams.
+//! arrives here is an already-decoded
+//! [`ExternalPeripheralSensorReading`](variegated_controller_types::ExternalPeripheralSensorReading)
+//! in grams.
 //! Nothing in this module knows or cares which make of scale produced it, so a second
 //! driver on the comms side reaches this code unchanged.
 //!
@@ -22,7 +24,6 @@
 use alloc::boxed::Box;
 use core::cell::Cell;
 use async_trait::async_trait;
-use defmt::Format;
 use variegated_log::{log_info, log_warn};
 use embassy_sync::blocking_mutex::raw::{NoopRawMutex, RawMutex};
 use embassy_sync::channel::{Receiver, Sender as ChannelSender};
@@ -30,8 +31,8 @@ use embassy_sync::signal::Signal;
 use embassy_sync::watch::Sender as WatchSender;
 use variegated_controller_types::debug::{name, DebugEvent};
 use variegated_controller_types::{
-    BatteryLevelType, ExternalPeripheralSensorReading, FlowRateType, PeripheralId,
-    PeripheralStatusProvider, PeripheralType, ScaleOp, WeightType,
+    BatteryLevelType, FlowRateType, PeripheralId, PeripheralStatusProvider, PeripheralType,
+    ScaleOp, WeightType,
 };
 
 use crate::scale::{ScaleController, ScaleError};
@@ -71,14 +72,13 @@ pub const BLUETOOTH_SCALE_ENDPOINT_FLOW: u8 = 1;
 /// bury the log.
 pub const BLUETOOTH_SCALE_ENDPOINT_BATTERY: u8 = 2;
 
-/// Message type for Bluetooth scale updates from the comms layer
-#[derive(Clone, Debug, Format)]
-pub enum BluetoothScaleUpdate {
-    /// A sensor reading from the scale
-    Reading(ExternalPeripheralSensorReading),
-    /// Connection status changed
-    ConnectionChanged(bool),
-}
+/// Message type for Bluetooth scale updates from the comms layer.
+///
+/// Defined in `variegated-controller-types` and re-exported here, where its consumers
+/// are. It had to move so that the dispatcher that fills this channel --
+/// `variegated_controller_lib::external_sensor_dispatcher::CommsDeviceDispatcher` -- can
+/// be host-tested; this crate cannot be built for a host.
+pub use variegated_controller_types::BluetoothScaleUpdate;
 
 /// A Bluetooth scale - runs as an async task, receives updates from comms
 pub struct BluetoothScale<'a, M: RawMutex, const N: usize, const UPDATE_CHAN_SIZE: usize> {

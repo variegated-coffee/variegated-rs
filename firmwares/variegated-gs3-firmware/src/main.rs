@@ -126,7 +126,7 @@ use variegated_tlc59108::{GroupMode, IrefConfig, Tlc59108Config};
 #[cfg(not(feature = "pwm-leds"))]
 use variegated_tlc59108::LedState;
 use variegated_comms::esp_transceiver_main;
-use variegated_controller_lib::external_sensor_dispatcher::ExternalSensorDispatcher;
+use variegated_controller_lib::external_sensor_dispatcher::CommsDeviceDispatcher;
 use variegated_controller_lib::schedule::{run_schedule, ScheduleStore as ScheduleStoreTrait, SequentialStorageScheduleStore};
 #[cfg(feature = "gravity")]
 use variegated_gravity_driver::Gravity;
@@ -255,8 +255,8 @@ static ESP_UART_RX_BUF: StaticCell<[u8; ESP_UART_BUF_LEN]> = StaticCell::new();
 //
 // One variant, not one per feature. A `belka` / `not(belka)` pair differing only in
 // `Some(dispatcher)` versus `None` becomes a matrix as soon as there is a second
-// comms-fed device. `ExternalDeviceDispatcher` is always present and cfg-gates its
-// *fields* instead, so the feature set changes what it routes rather than whether it
+// comms-fed device. `CommsDeviceDispatcher` is always present and carries an `Option`
+// per device instead, so the feature set changes what it routes rather than whether it
 // exists.
 #[embassy_executor::task]
 async fn esp_transceiver_task(
@@ -266,7 +266,7 @@ async fn esp_transceiver_task(
     command_sender: embassy_sync::channel::Sender<'static, SyncSendRawMutex, MachineCommand, 10>,
     machine_definition: MachineDefinition,
     routine_repository: &'static RoutineRepositoryMutex,
-    dispatcher: &'static ExternalDeviceDispatcher,
+    dispatcher: &'static CommsDeviceDispatcher,
     debug_command_sender: embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, DebugCommand, 4>,
     scale_command_receiver: Option<embassy_sync::channel::Receiver<'static, SyncSendRawMutex, (variegated_controller_types::PeripheralId, variegated_controller_types::ScaleOp), 4>>,
     brew_sensor_command_receiver: Option<embassy_sync::channel::Receiver<'static, SyncSendRawMutex, (variegated_controller_types::PeripheralId, variegated_controller_types::BrewSensorOp), 4>>,
@@ -1245,7 +1245,7 @@ static BLUETOOTH_SCALE_COMMAND_CHANNEL: StaticCell<Channel<SyncSendRawMutex, (va
 #[cfg(feature = "belka")]
 static BELKA_COMMAND_CHANNEL: StaticCell<Channel<SyncSendRawMutex, (variegated_controller_types::PeripheralId, variegated_controller_types::BrewSensorOp), 4>> = StaticCell::new();
 
-static EXTERNAL_DEVICE_DISPATCHER: StaticCell<ExternalDeviceDispatcher> = StaticCell::new();
+static EXTERNAL_DEVICE_DISPATCHER: StaticCell<CommsDeviceDispatcher> = StaticCell::new();
 
 // Heating element coordination signals
 static INTERLOCK_ENABLED_SIGNAL: StaticCell<Signal<CriticalSectionRawMutex, bool>> = StaticCell::new();
@@ -2024,66 +2024,6 @@ async fn storage_task(
                 }
             }
         }
-    }
-}
-
-/// Routes readings and connection changes from the comms processor to whichever
-/// comms-fed devices this build has.
-///
-/// The comms layer registers exactly one `&'static dyn ExternalSensorDispatcher` and
-/// hands it *every* reading, regardless of id, so the id filtering has to happen here.
-/// Each device gets its own channel and its own id; a reading matching neither is
-/// dropped, which is what happens today to anything the comms processor forwards for a
-/// peripheral this build does not know about.
-///
-/// The fields are cfg-gated rather than the whole struct, so adding a third device is a
-/// field and two match arms rather than another dispatcher type.
-struct ExternalDeviceDispatcher {
-    #[cfg(feature = "belka")]
-    belka_sender: embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, BelkaUpdate, 10>,
-    #[cfg(feature = "belka")]
-    belka_peripheral_id: variegated_controller_types::PeripheralId,
-
-    #[cfg(feature = "bluetooth-group-1-scale")]
-    group_1_scale_sender: embassy_sync::channel::Sender<'static, CriticalSectionRawMutex, BluetoothScaleUpdate, 10>,
-    #[cfg(feature = "bluetooth-group-1-scale")]
-    group_1_scale_peripheral_id: variegated_controller_types::PeripheralId,
-}
-
-impl ExternalSensorDispatcher for ExternalDeviceDispatcher {
-    fn dispatch_reading(&self, reading: &variegated_controller_types::ExternalPeripheralSensorReading) {
-        #[cfg(feature = "belka")]
-        if reading.id == self.belka_peripheral_id {
-            let _ = self.belka_sender.try_send(BelkaUpdate::Reading(reading.clone()));
-            return;
-        }
-
-        #[cfg(feature = "bluetooth-group-1-scale")]
-        if reading.id == self.group_1_scale_peripheral_id {
-            // `try_send`, so a full channel drops one weight rather than blocking the
-            // UART reader this runs on. A scale notifies far faster than the Belka
-            // Portal, and the next weight supersedes this one within ~100 ms.
-            let _ = self.group_1_scale_sender.try_send(BluetoothScaleUpdate::Reading(reading.clone()));
-            return;
-        }
-
-        let _ = reading;
-    }
-
-    fn dispatch_connection_status(&self, peripheral_id: variegated_controller_types::PeripheralId, connected: bool) {
-        #[cfg(feature = "belka")]
-        if peripheral_id == self.belka_peripheral_id {
-            let _ = self.belka_sender.try_send(BelkaUpdate::ConnectionChanged(connected));
-            return;
-        }
-
-        #[cfg(feature = "bluetooth-group-1-scale")]
-        if peripheral_id == self.group_1_scale_peripheral_id {
-            let _ = self.group_1_scale_sender.try_send(BluetoothScaleUpdate::ConnectionChanged(connected));
-            return;
-        }
-
-        let _ = (peripheral_id, connected);
     }
 }
 
@@ -3124,15 +3064,18 @@ async fn main_task(
     }
 
     // Initialize the external device dispatcher
-    let external_device_dispatcher: &'static ExternalDeviceDispatcher = EXTERNAL_DEVICE_DISPATCHER.init(ExternalDeviceDispatcher {
-        #[cfg(feature = "belka")]
-        belka_sender: belka_update_channel.sender(),
-        #[cfg(feature = "belka")]
-        belka_peripheral_id: BELKA_PERIPHERAL_ID,
+    let external_device_dispatcher: &'static CommsDeviceDispatcher = EXTERNAL_DEVICE_DISPATCHER.init(CommsDeviceDispatcher {
         #[cfg(feature = "bluetooth-group-1-scale")]
-        group_1_scale_sender: bluetooth_group_1_scale_update_channel.sender(),
-        #[cfg(feature = "bluetooth-group-1-scale")]
-        group_1_scale_peripheral_id: BLUETOOTH_GROUP_1_SCALE_PERIPHERAL_ID,
+        scale: Some((
+            BLUETOOTH_GROUP_1_SCALE_PERIPHERAL_ID,
+            bluetooth_group_1_scale_update_channel.sender(),
+        )),
+        #[cfg(not(feature = "bluetooth-group-1-scale"))]
+        scale: None,
+        #[cfg(feature = "belka")]
+        brew_sensor: Some((BELKA_PERIPHERAL_ID, belka_update_channel.sender())),
+        #[cfg(not(feature = "belka"))]
+        brew_sensor: None,
     });
 
     let command_channel: &'static Channel<_, _, 10> = COMMAND_CHANNEL.init(Channel::new());
@@ -3295,6 +3238,14 @@ async fn main_task(
             capabilities: scale_capabilities,
             support_calibration: true,
             via_comms_mcu: false,
+            // The opposite way round from a Bluetooth scale on both counts: a load cell
+            // wired to the machine calibrates but has no display, so there is no timer to
+            // run. `GravityController::get_capabilities` reports `timer: false` and
+            // `control_timer` returns `TimerNotSupported`; this has to agree.
+            //
+            // Absent until now, which is why `--features gravity` did not compile -- the
+            // build coverage this feature exists to provide was never actually taken.
+            support_timer: false,
         };
         let _ = machine_definition.add_peripheral(GRAVITY_PERIPHERAL_ID, scale_def);
     }
