@@ -119,24 +119,34 @@ define_counters! {
         /// "can the radio hear anything right now" -- run one scan idle and one under
         /// load and compare.
         BleAdvReports = 14,
-        /// Connect attempts started. The denominator for the three below; without it a
-        /// rising failure count cannot be told from a rising attempt rate.
-        BleConnectAttempts = 15,
-        /// Attempts where the ten-second timeout expired.
+        /// Devices entered into a connect attempt's accept list.
         ///
-        /// The one to watch for this bug. A timeout means the controller listened and
-        /// never saw the peripheral -- which on a single antenna shared with a loaded
-        /// Wi-Fi stack is as easily airtime as an absent device, hence `BleAdvReports`
-        /// and `BleRunnerGapMaxMs` next to it.
-        BleConnectTimeouts = 16,
-        /// Attempts the host failed outright, rather than timing out. A different fault
-        /// entirely: the stack said no, so the radio is not the place to look.
+        /// Counts *devices*, not attempts: one `LE Create Connection` now covers every
+        /// device waiting for a link, so this rises by the size of the accept list each
+        /// time one is issued. The denominator for the three below.
+        BleConnectAttempts = 15,
+        /// Times the outstanding connect was cancelled and re-issued.
+        ///
+        /// Was `BleConnectTimeouts`, which counted the ten-second per-attempt timeout that
+        /// no longer exists -- a connect is now left outstanding until the peripheral
+        /// appears, so waiting is not a failure and there is nothing to time.
+        ///
+        /// What replaced it is the cost the new design does carry. Re-issuing means
+        /// cancelling an `LE Create Connection` and clearing the filter accept list, and
+        /// the controller refuses the clear until the cancel lands -- so a high rate here
+        /// is what turns into `BleConnectErrors` below. Expect one per slot assignment or
+        /// dropped link; a steadily climbing count means something is churning the
+        /// association list.
+        BleConnectRestarts = 16,
+        /// Attempts the host failed outright. The stack said no, so the radio is not the
+        /// place to look -- most likely the accept-list race described above.
         BleConnectErrors = 17,
         /// Attempts dropped part-way because a scan request arrived.
         ///
-        /// Nonzero here means connects are losing races to scans, and since an abandoned
-        /// attempt starts the same two-second cooldown a failure does, a device can be
-        /// starved indefinitely without ever recording a timeout.
+        /// Nonzero here means connects are losing races to scans. Less serious than it was:
+        /// an abandoned attempt no longer starts a two-second cooldown, so the connect
+        /// resumes as soon as the scan finishes rather than being starved by a stream of
+        /// requests.
         BleConnectAbandoned = 18,
 
         /// Times the BLE host runner returned an error and had to be restarted.
@@ -195,13 +205,22 @@ define_indicators! {
         /// nothing has arrived -- `run_with_handler` is always waiting on the controller
         /// -- so a large value here is not explained away by a quiet link.
         BleRunnerGapMaxMs = 3,
-        /// The longest a connect attempt waited to start, in milliseconds.
+        /// The longest a device waited from wanting a link to having one, in milliseconds.
         ///
-        /// Attempts are serialized through one `Central` and each may run for ten
-        /// seconds, so this is how long an address sat behind the others in its pass. It
-        /// separates "the Belka's attempt failed" from "the Belka's attempt barely
-        /// happened", which look identical from a timeout count alone.
-        BleConnectWaitMaxMs = 4,
+        /// This is the number the connection loop exists to keep small, measured end to
+        /// end: from the moment a device joins the wanted set -- registered by its slot, or
+        /// returned to it by a dropped link -- to the moment its `LE Connection Complete`
+        /// arrives. Peripherals that are simply switched off inflate it without anything
+        /// being wrong, so read it while deliberately power-cycling one.
+        ///
+        /// Was `BleConnectWaitMaxMs`, the time an address spent queued behind other
+        /// addresses in the same pass. That quantity is gone: attempts are no longer
+        /// serialized per device, so there is no queue to sit in, and the figure it used to
+        /// report would now always be zero.
+        ///
+        /// Expect roughly one `SCAN_INTERVAL`. Substantially more, with `BleAdvReports`
+        /// healthy, points at airtime rather than at this loop.
+        BleTimeToConnectMaxMs = 4,
     }
 }
 
@@ -234,12 +253,13 @@ static LAST_BLE_POLL_US: AtomicU32 = AtomicU32::new(0);
 /// Running maximum BLE runner poll gap, taken and cleared by the sampler.
 static MAX_BLE_GAP_US: AtomicU32 = AtomicU32::new(0);
 
-/// Running maximum connect queue wait, in milliseconds, taken and cleared by the sampler.
+/// Running maximum time from wanting a link to having one, in milliseconds, taken and
+/// cleared by the sampler.
 ///
 /// Milliseconds rather than microseconds here, unlike the two gaps above: the value comes
 /// in as an `embassy_time::Duration` already and the interesting range is seconds, so
 /// there is no resolution to protect.
-static MAX_CONNECT_WAIT_MS: AtomicU32 = AtomicU32::new(0);
+static MAX_TIME_TO_CONNECT_MS: AtomicU32 = AtomicU32::new(0);
 
 /// Record that a Wi-Fi association was lost.
 ///
@@ -261,15 +281,19 @@ pub fn note_ble_adv_report() {
     COUNTERS.handle(CounterId::BleAdvReports).increment();
 }
 
-/// Record a connect attempt starting, and how long it waited to.
-pub fn note_ble_connect_attempt(waited: Duration) {
+/// Record one device being entered into a connect attempt's accept list.
+pub fn note_ble_connect_attempt() {
     COUNTERS.handle(CounterId::BleConnectAttempts).increment();
-    MAX_CONNECT_WAIT_MS.fetch_max(waited.as_millis() as u32, Ordering::Relaxed);
 }
 
-/// Record a connect attempt that hit its timeout.
-pub fn note_ble_connect_timeout() {
-    COUNTERS.handle(CounterId::BleConnectTimeouts).increment();
+/// Record the outstanding connect being cancelled so a new accept list can be programmed.
+pub fn note_ble_connect_restart() {
+    COUNTERS.handle(CounterId::BleConnectRestarts).increment();
+}
+
+/// Record a device reaching a connected link, and how long it waited from wanting one.
+pub fn note_ble_connected(waited: Duration) {
+    MAX_TIME_TO_CONNECT_MS.fetch_max(waited.as_millis() as u32, Ordering::Relaxed);
 }
 
 /// Record a connect attempt the host failed.
@@ -518,8 +542,8 @@ pub async fn sampler_task() -> ! {
             .handle(IndicatorId::BleRunnerGapMaxMs)
             .set((MAX_BLE_GAP_US.swap(0, Ordering::Relaxed) / 1000) as u64);
         INDICATORS
-            .handle(IndicatorId::BleConnectWaitMaxMs)
-            .set(MAX_CONNECT_WAIT_MS.swap(0, Ordering::Relaxed) as u64);
+            .handle(IndicatorId::BleTimeToConnectMaxMs)
+            .set(MAX_TIME_TO_CONNECT_MS.swap(0, Ordering::Relaxed) as u64);
 
         bus::publish(sampler.counter_payload());
         bus::publish(sampler.indicator_payload());

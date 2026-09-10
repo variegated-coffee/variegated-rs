@@ -39,7 +39,7 @@
 //! The generic costs one extra copy of this function's machine code, which is the same
 //! code a hand-written second loop would have cost anyway.
 
-use embassy_futures::select::{select, select3, Either3};
+use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Sender;
 use embassy_sync::pubsub::Subscriber;
@@ -419,20 +419,24 @@ pub async fn run_scale_slot<P: ScaleProtocol>(
     loop {
         if !P::is_connected(&handle, stack, address).await {
             status::set_slot_connected(slot, false);
-            Timer::after(Duration::from_secs(1)).await;
+            // Blocks until the connection manager establishes the link, rather than waking
+            // once a second to ask. The manager keeps one connect outstanding across every
+            // wanted device, so the link can appear at any moment and there is no pass
+            // boundary worth aligning a poll to.
+            handle.register_device(address).wait_until_connected().await;
             continue;
         }
 
         log_info!("{} scale connected, creating GATT client...", P::NAME);
 
-        match P::connect(&handle, stack, address).await {
+        let made_progress = match P::connect(&handle, stack, address).await {
             Some((_conn, gatt)) => {
                 log_info!("{} GATT client created", P::NAME);
 
-                select(P::run_gatt_task(&gatt), async {
+                let opened = select(P::run_gatt_task(&gatt), async {
                     let Some(mut session) = P::open(&gatt).await else {
                         log_error!("Failed to initialize {} scale", P::NAME);
-                        return;
+                        return false;
                     };
 
                     log_info!("{} scale initialized successfully", P::NAME);
@@ -532,20 +536,39 @@ pub async fn run_scale_slot<P: ScaleProtocol>(
                             break;
                         }
                     }
+
+                    true
                 })
                 .await;
 
                 log_info!("{} GATT task completed, connection dropped", P::NAME);
                 status::set_slot_connected(slot, false);
+
+                // `Either::First` means the GATT task ended first -- the link went away
+                // under a session that was working. Nothing to back off from: the loop goes
+                // straight back to waiting for the manager to reconnect.
+                matches!(opened, Either::First(()) | Either::Second(true))
             }
             None => {
                 log_error!("Failed to create {} GATT client", P::NAME);
                 status::set_slot_connected(slot, false);
+                false
             }
-        }
+        };
 
-        log_info!("Restarting {} measurement loop...", P::NAME);
-        Timer::after(Duration::from_secs(5)).await;
+        // Only a *failed* setup waits, and only to keep a failure that repeats from
+        // spinning.
+        //
+        // This used to be unconditional, which meant a scale that dropped and came back sat
+        // out five seconds on top of however long the reconnect itself took. That was
+        // invisible while reconnects took ten to thirty seconds; now that they take about
+        // one, it would have been most of the remaining delay. A clean session end needs no
+        // delay at all -- the top of the loop blocks in `wait_until_connected` until there
+        // is something to do, so there is nothing here to spin on.
+        if !made_progress {
+            log_info!("Restarting {} measurement loop...", P::NAME);
+            Timer::after(Duration::from_secs(5)).await;
+        }
     }
 }
 

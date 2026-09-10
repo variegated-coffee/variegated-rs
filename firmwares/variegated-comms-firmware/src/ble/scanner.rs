@@ -134,12 +134,16 @@ impl ScanSink for ScanPrinter {
     // events worth reading. As a sampled series they are free and can be differenced
     // into a rate.
 
-    fn connect_attempt(&self, _address: BdAddr, waited: embassy_time::Duration) {
-        crate::instrumentation::note_ble_connect_attempt(waited);
+    fn connect_attempt(&self, _address: BdAddr) {
+        crate::instrumentation::note_ble_connect_attempt();
     }
 
-    fn connect_timed_out(&self, _address: BdAddr) {
-        crate::instrumentation::note_ble_connect_timeout();
+    fn connected(&self, _address: BdAddr, waited: embassy_time::Duration) {
+        crate::instrumentation::note_ble_connected(waited);
+    }
+
+    fn connect_restarted(&self) {
+        crate::instrumentation::note_ble_connect_restart();
     }
 
     fn connect_error(&self, _address: BdAddr) {

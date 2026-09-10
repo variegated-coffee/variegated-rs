@@ -28,8 +28,9 @@ use crate::channels::{
 };
 use variegated_trouble_connection_manager::ScanRequest;
 use variegated_controller_types::bluetooth::{
-    reconcile_bluetooth_slots, BluetoothBond, BluetoothDriverKind, BluetoothSecurityLevel,
-    BluetoothSlotAssignment, BluetoothSlotAssignments, MAX_BLUETOOTH_PERIPHERALS,
+    reconcile_bluetooth_slots, BluetoothBond, BluetoothBonds, BluetoothDriverKind,
+    BluetoothSecurityLevel, BluetoothSlotAssignment, BluetoothSlotAssignments,
+    MAX_BLUETOOTH_PERIPHERALS,
 };
 use variegated_controller_types::PeripheralId;
 use variegated_log::log_warn;
@@ -70,7 +71,7 @@ pub async fn ble_devices_task(
         join(
             manager.run(scanner),
             join(
-                join(reconcile_associations_loop(), bond_install_loop(stack)),
+                join(reconcile_associations_loop(), bond_install_loop(stack, manager)),
                 join(reconnect_request_loop(handle.clone()), scan_request_loop(manager)),
             ),
         ),
@@ -86,8 +87,12 @@ pub async fn ble_devices_task(
 /// link reports nothing, so the symptom is a dial that connects and does nothing.
 ///
 /// The sole receiver on [`BT_BONDS`]; every other reader uses `try_get`.
+///
+/// Takes the connection manager only to hold the radio idle across the install; see the
+/// `with_radio_idle` call below for why that is not optional.
 async fn bond_install_loop(
     stack: &'static Stack<'static, ExternalController<BleConnector<'static>, 20>, DefaultPacketPool>,
+    manager: &'static BleConnectionManager<'static, ExternalController<BleConnector<'static>, 20>, DefaultPacketPool>,
 ) {
     // Publish this board's own BLE address, once the runner has read it from the controller.
     //
@@ -123,6 +128,37 @@ async fn bond_install_loop(
     loop {
         let list = bonds.changed().await;
 
+        // Held idle across the whole install, which is what makes the resolving list
+        // actually reach the controller.
+        //
+        // `add_bond_information` does not write that list; it queues an update that
+        // trouble-host applies the next time advertising, scanning and connecting are all
+        // idle. The connection manager keeps a connect outstanding continuously, so left to
+        // itself that moment never arrives -- and a peer that distributed an IRK may
+        // advertise with a resolvable private address, which *only* the resolving list can
+        // match. The failure is silent and total: bonds install, the log says so, and the
+        // device simply never connects again.
+        //
+        // Advertising is not a problem here: `improv_task` advertises only inside an
+        // explicitly opened provisioning window, so the outstanding connect is the only
+        // thing that has to be stood down.
+        manager
+            .with_radio_idle(async || {
+                install_bonds(stack, &list);
+            })
+            .await;
+    }
+}
+
+/// Install one list of bonds into the Security Manager.
+///
+/// Split out from [`bond_install_loop`] so it can be handed to `with_radio_idle` as a
+/// single closure; it holds no awaits and is called only from there.
+fn install_bonds(
+    stack: &'static Stack<'static, ExternalController<BleConnector<'static>, 20>, DefaultPacketPool>,
+    list: &BluetoothBonds,
+) {
+    {
         // Installed rather than reconciled: the stack has no "forget everything" call, and
         // a bond the application processor has dropped is one it will not send again after
         // the next reset. Re-adding a bond that is already present replaces it, so a repeat
@@ -561,12 +597,16 @@ pub async fn ble_slot_task(
 /// handles are not `'static` -- they borrow the manager, which this task owns -- so
 /// there is nowhere else on this processor that can reach a `Connection`.
 ///
-/// The reconnect is performed by *disconnecting*: the manager's maintenance loop
-/// notices a device whose connection is no longer alive, clears it, waits out its
-/// two-second cooldown and connects again. Asking it to connect directly would not
-/// work anyway, since it refuses a device it already believes is connected -- and
-/// "already connected" is precisely the state an operator reaches for this command
-/// from, when the link is nominally up and behaving badly.
+/// The reconnect is performed by *disconnecting*: the manager notices on its next
+/// housekeeping tick that the connection is no longer alive, clears it, and re-issues its
+/// outstanding connect with this device back in the accept list. Asking it to connect
+/// directly would not work anyway, since it does not offer such a call -- and a device it
+/// already believes is connected is not in the wanted set, which is precisely the state an
+/// operator reaches for this command from, when the link is nominally up and behaving
+/// badly.
+///
+/// The wait after the disconnect is now a housekeeping tick rather than a tick plus a
+/// two-second cooldown, so this command lands faster than it used to.
 ///
 /// Ids this firmware is not serving are rejected by the dispatcher, before the signal,
 /// so anything arriving here is one this loop can act on. The address is still looked up
@@ -641,7 +681,12 @@ async fn belka_measurement_loop(
         };
 
         if !is_connected {
-            Timer::after(Duration::from_secs(1)).await;
+            // Blocks rather than polling once a second; see
+            // `DeviceHandle::wait_until_connected`.
+            handle
+                .register_device(belka_address)
+                .wait_until_connected()
+                .await;
             continue;
         }
 
@@ -654,7 +699,7 @@ async fn belka_measurement_loop(
             driver.gatt_client().await
         };
 
-        match result {
+        let made_progress = match result {
             Ok((_conn, gatt)) => {
                 log_info!("GATT client created, running task...");
 
@@ -768,15 +813,23 @@ async fn belka_measurement_loop(
 
                 // Signal disconnection
                 status::set_slot_connected(slot, false);
+                true
             }
             Err(e) => {
                 log_error!("Failed to create GATT client: {:?}", e);
                 status::set_slot_connected(slot, false);
+                false
             }
-        }
+        };
 
-        // Wait before retrying
-        log_info!("Restarting Belka measurement loop...");
-        Timer::after(Duration::from_secs(5)).await;
+        // Only a failed GATT setup waits, and only so a failure that repeats cannot spin.
+        // A clean disconnect goes straight back to the top, which blocks in
+        // `wait_until_connected` until the manager has the link up again -- the same change
+        // made in the scale slot, and for the same reason: five seconds was invisible
+        // against ten-second connect attempts and is not invisible against one-second ones.
+        if !made_progress {
+            log_info!("Restarting Belka measurement loop...");
+            Timer::after(Duration::from_secs(5)).await;
+        }
     }
 }

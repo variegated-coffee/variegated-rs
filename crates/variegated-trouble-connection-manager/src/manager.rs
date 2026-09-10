@@ -7,9 +7,10 @@ use trouble_host::PacketPool;
 use bt_hci::controller::ControllerCmdSync;
 use bt_hci::cmd::le::{LeSetScanParams, LeSetScanEnable};
 
-use embassy_futures::select::{select, Either};
+use embassy_futures::select::{select3, select4, Either3, Either4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
+use embassy_sync::watch::Watch;
 
 use crate::handle::ManagerHandle;
 use crate::types::ConnectionState;
@@ -67,30 +68,41 @@ pub trait ScanSink {
     // can be silently left unimplemented is a hook that will be, at which point a metric
     // reads a flat zero and gets believed.
 
-    /// An attempt is about to start, after `waited` spent queued behind other addresses
-    /// in the same pass.
+    /// This address has been entered into the accept list of an attempt about to start.
     ///
-    /// The wait is the interesting half: attempts are serialized through one `Central`
-    /// and each runs up to ten seconds, so a device four places down the list can be
-    /// half a minute from being tried without anything having failed.
-    fn connect_attempt(&self, address: BdAddr, waited: Duration);
+    /// Called once per device, not once per attempt: a single `LE Create Connection` now
+    /// covers every device waiting for a link. There is no queue wait to report, because
+    /// there is no queue -- that was the point of the change.
+    fn connect_attempt(&self, address: BdAddr);
 
-    /// The ten-second `with_timeout` expired -- the controller never established a link.
+    /// A link came up, `waited` after the device first wanted one.
     ///
-    /// Distinct from [`Self::connect_error`] because they mean opposite things: this is
-    /// "we listened and heard nothing", which on a shared antenna is as likely to be
-    /// airtime as an absent device.
-    fn connect_timed_out(&self, address: BdAddr);
+    /// The measurement the loop is judged on, and it deliberately starts from when the
+    /// device joined the wanted set rather than from when the current attempt was issued:
+    /// an attempt re-issued because some *other* slot changed must not reset this one's
+    /// clock, or the number flatters itself exactly when the loop is busiest.
+    fn connected(&self, address: BdAddr, waited: Duration);
 
-    /// The host returned an error rather than timing out.
+    /// The outstanding connect was cancelled so a new accept list could be programmed.
+    ///
+    /// Not a failure -- it is how a newly registered device gets waited for. It is counted
+    /// because it is not free: the re-issue has to clear the controller's accept list,
+    /// which is refused until the cancellation lands, so a high rate here is what shows up
+    /// as [`Self::attempt_failed`].
+    fn connect_restarted(&self);
+
+    /// The host returned an error from the attempt.
+    ///
+    /// There is no timeout counterpart any more. An attempt that is merely waiting is
+    /// working -- the controller is listening -- so the only way a connect ends without a
+    /// link is that something refused it.
     fn connect_error(&self, address: BdAddr);
 
     /// A scan request arrived mid-attempt and the attempt was dropped for it.
     ///
-    /// Worth counting separately from a timeout: the device may have been about to
-    /// connect, and the abandonment also starts the same two-second cooldown a failure
-    /// does, so a stream of scan requests can starve a connect indefinitely without
-    /// producing a single failure.
+    /// Less costly than it was: an abandoned attempt no longer starts a two-second
+    /// cooldown, so the connect resumes as soon as the scan finishes rather than being
+    /// starved by a stream of requests.
     fn connect_abandoned(&self, address: BdAddr);
 }
 
@@ -119,9 +131,16 @@ const SCAN_WINDOW: Duration = Duration::from_millis(150);
 /// loop does essentially always, and it should be quiet.
 ///
 /// The budget it is sized against is discovery within 5-10 s of a scale being switched
-/// on. Worst case here is one cooldown plus one interval, so about 4 s, with the typical
-/// case nearer 2 s. That leaves room to lengthen this further if Wi-Fi still needs the
-/// airtime.
+/// on. This is now very nearly the *whole* of that budget rather than one term in it: the
+/// connect is left outstanding, so a device that powers on is caught by the first pass
+/// that overlaps its advertising, giving a worst case of about one interval and a typical
+/// case of half of one.
+///
+/// It used to share the budget with a two-second cooldown and a ten-second per-attempt
+/// timeout that could hide several times this behind it, which is why the figure quoted
+/// here never matched what the machine did. Re-measure before deciding this needs to
+/// change: with one attempt now serving every device, there is more headroom here than
+/// there has ever been, not less.
 const SCAN_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Listen window for a user-initiated discovery scan.
@@ -173,13 +192,67 @@ const SCAN_START_ATTEMPTS: usize = 5;
 /// See [`SCAN_START_ATTEMPTS`].
 const SCAN_START_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 
+/// How much of the controller's filter accept list this loop is willing to use.
+///
+/// The whole design rests on one `LE Create Connection` covering *every* device that wants
+/// connecting, so the accept list is the thing that caps how many peripherals can be waited
+/// for at once. The ESP32-C6 controller advertises `whitelist_size: 12`
+/// (`esp-radio-fork/src/ble/os_adapter_esp32c6.rs`), and each device costs **two** entries
+/// because its address is offered under both kinds -- so this supports six devices, against
+/// a firmware limit of four (`MAX_BLUETOOTH_PERIPHERALS`) and a device table of eight.
+///
+/// The table being larger than this is deliberate rather than an oversight: registering a
+/// seventh device is a caller bug that [`BleConnectionManagerShared::set_maintain_connection`]
+/// already reports, and silently connecting to some arbitrary six of them would hide it.
+/// Overflow here is logged for the same reason.
+const MAX_ACCEPT_LIST_ENTRIES: usize = 12;
+
+/// How often the loop looks up from a pending connect to notice a dropped link.
+///
+/// This is *not* a retry interval and nothing is re-issued when it fires -- the outstanding
+/// connect survives the tick untouched unless the set of wanted devices actually changed.
+/// It exists only because a disconnect is discovered by polling `Connection::is_connected`
+/// rather than by an event, so something has to look.
+///
+/// Keep it short: this is the delay between a peripheral dropping and the loop starting to
+/// listen for it again, and it is now one of the few remaining fixed costs on the reconnect
+/// path.
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// How long to wait before re-issuing a connect the controller refused.
+///
+/// Same reasoning as [`SCAN_START_RETRY_INTERVAL`], and for very nearly the same race.
+/// `Central::connect` opens by calling `set_accept_filter`, which issues
+/// `LE Clear Filter Accept List` -- Command Disallowed while a previous `LE Create
+/// Connection` is still outstanding. Re-issuing after a set change drops the old future,
+/// which queues `LeCreateConnCancel`, but completion is asynchronous and cannot be awaited
+/// from here (`CommandState::wait_idle` is private to trouble-host).
+///
+/// Only the *error* path pays this. A connect that is merely waiting for a device to
+/// appear is never retried, because there is nothing to retry -- it is already listening.
+const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+
+/// How many tasks may wait on [`BleConnectionManager::connection_changed`] at once.
+///
+/// One per slot task that can be blocked waiting for its peripheral, plus headroom: four
+/// scale/input slots, the Belka Portal loop, and the operator-forced reconnect. Exhausting
+/// these is a wiring bug rather than a runtime condition, so
+/// [`crate::DeviceHandle::wait_until_connected`] panics rather than degrading to a poll --
+/// a slot that quietly went back to polling would be invisible.
+pub(crate) const CONNECTION_WATCHERS: usize = 8;
+
 /// State for a single managed device
 pub(crate) struct DeviceState<'a, P: PacketPool> {
     address: BdAddr,
     maintain_connection: bool,
     connection: Option<Connection<'a, P>>,
     state: ConnectionState,
-    last_disconnect: Option<embassy_time::Instant>,
+    /// When this device first wanted a link it does not have.
+    ///
+    /// Set on the first attempt that lists it and left alone by subsequent ones, so that an
+    /// attempt re-issued on another slot's behalf does not reset it. Cleared when the link
+    /// is established, which is also when it is reported.
+    wanted_since: Option<embassy_time::Instant>,
 }
 
 /// Shared state accessed by handles (no Central here!)
@@ -207,7 +280,7 @@ impl<'a, P: PacketPool> BleConnectionManagerShared<'a, P> {
                 maintain_connection: true,
                 connection: None,
                 state: ConnectionState::Disconnected,
-                last_disconnect: None,
+                wanted_since: None,
             };
             // Capacity is a const generic on a heapless map, so this is the one failure
             // the caller cannot see coming and cannot recover from. It used to be
@@ -282,6 +355,104 @@ impl<'a, P: PacketPool> BleConnectionManagerShared<'a, P> {
             .get(&address)
             .and_then(|state| state.connection.as_ref())
     }
+
+    /// Every address that wants a link and does not have one.
+    ///
+    /// Deliberately *not* filtered on [`ConnectionState::Connecting`], the way the old
+    /// per-device loop was. There is now one attempt covering all of these at once, so
+    /// "connecting" is a property of the whole set rather than of an individual device,
+    /// and excluding them here would empty the list the moment the attempt started.
+    pub(crate) fn wanted_addresses(&self) -> Vec<BdAddr, 8> {
+        let mut addrs = Vec::new();
+        for (address, state) in self.devices.iter() {
+            if state.maintain_connection && state.connection.is_none() {
+                let _ = addrs.push(*address);
+            }
+        }
+        addrs
+    }
+
+    /// Drop links the controller has already torn down.
+    ///
+    /// Returns whether anything changed, which is what tells the loop its accept list is
+    /// stale and a device needs listening for again.
+    pub(crate) fn sweep_disconnected(&mut self) -> bool {
+        let mut changed = false;
+        for (_address, state) in self.devices.iter_mut() {
+            let dropped = state
+                .connection
+                .as_ref()
+                .is_some_and(|conn| !conn.is_connected());
+            if dropped {
+                defmt::info!("Device {} disconnected, cleaning up", state.address);
+                state.connection = None;
+                state.state = ConnectionState::Disconnected;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// Mark every address in `addrs` as being waited for.
+    pub(crate) fn mark_connecting(&mut self, addrs: &[BdAddr]) {
+        let now = embassy_time::Instant::now();
+        for address in addrs {
+            if let Some(state) = self.devices.get_mut(address) {
+                state.state = ConnectionState::Connecting;
+                // `get_or_insert`, not an assignment: a device already waiting keeps the
+                // clock it started, so an attempt re-issued for someone else's benefit does
+                // not make this one look faster than it was.
+                let _ = state.wanted_since.get_or_insert(now);
+            }
+        }
+    }
+
+    /// Undo [`Self::mark_connecting`] for everything still without a link.
+    ///
+    /// Called when an attempt ends for any reason. A device left reading `Connecting` after
+    /// nothing is connecting for it would be reported as mid-handshake forever.
+    pub(crate) fn clear_connecting(&mut self) {
+        for (_address, state) in self.devices.iter_mut() {
+            if state.connection.is_none() && state.state == ConnectionState::Connecting {
+                state.state = ConnectionState::Disconnected;
+            }
+        }
+    }
+
+    /// File a freshly established link under the device that actually answered.
+    ///
+    /// The attempt covers several addresses, so which one connected is not known until the
+    /// link exists; `Connection::peer_address` is the only thing that says. Returns the
+    /// address on success, or `None` if the peer is not one this manager asked for -- which
+    /// should be impossible with an accept list in force, and is logged rather than ignored
+    /// precisely because it would mean the filter is not doing what this design assumes.
+    pub(crate) fn store_connection(
+        &mut self,
+        connection: Connection<'a, P>,
+    ) -> Option<(BdAddr, Duration)> {
+        let peer = connection.peer_address().addr;
+        match self.devices.get_mut(&peer) {
+            Some(state) => {
+                defmt::info!("Successfully connected to device {}", peer);
+                state.connection = Some(connection);
+                state.state = ConnectionState::Connected;
+                let waited = state
+                    .wanted_since
+                    .take()
+                    .map(|since| since.elapsed())
+                    .unwrap_or_default();
+                Some((peer, waited))
+            }
+            None => {
+                defmt::error!(
+                    "Connected to {}, which is not in the device table; dropping the link",
+                    peer
+                );
+                connection.disconnect();
+                None
+            }
+        }
+    }
 }
 
 /// BLE connection manager
@@ -293,6 +464,40 @@ pub struct BleConnectionManager<'a, C: Controller, P: PacketPool> {
     /// A `Signal` with exactly one waiter -- `run` -- and latest-wins, which is the right
     /// reading of a user pressing "scan" twice: they want one scan, not two queued.
     scan_request: Signal<CriticalSectionRawMutex, ScanRequest>,
+    /// Raised whenever the set of devices wanting a link may have changed.
+    ///
+    /// The old loop re-read the device table every pass and so needed nothing like this.
+    /// This one issues a single connect that stays outstanding indefinitely, which means
+    /// there is no longer any moment at which it would naturally look again -- so a slot
+    /// being assigned or released has to *pre-empt* the attempt, or a newly registered
+    /// device would wait behind a connect whose accept list predates it, forever.
+    ///
+    /// Latest-wins is right here too: several registrations in a row need one rebuild.
+    wanted_changed: Signal<CriticalSectionRawMutex, ()>,
+    /// Asks [`Self::run`] to stop connecting until [`Self::resume`] is called.
+    ///
+    /// Exists for exactly one caller: installing bonds. `Stack::add_bond_information` does
+    /// not write the controller's resolving list, it queues an update that trouble-host
+    /// applies the next time advertising, scanning and connecting are all idle -- and this
+    /// loop is otherwise never idle, so that moment would never arrive. A peer that
+    /// distributed an IRK may advertise with a resolvable private address, which only the
+    /// resolving list can match, so "never" means it silently never reconnects.
+    idle_request: Signal<CriticalSectionRawMutex, ()>,
+    /// Acknowledges [`Self::idle_request`]: the connect has been dropped.
+    idle_granted: Signal<CriticalSectionRawMutex, ()>,
+    /// Releases the idle window opened by [`Self::idle_request`].
+    idle_release: Signal<CriticalSectionRawMutex, ()>,
+    /// Ticked whenever a device's connection state changes.
+    ///
+    /// A wake-up, not a message: waiters re-read the state they care about rather than
+    /// consuming an event, so nothing breaks if two devices connect between polls. That is
+    /// what lets several slot tasks share one `Watch` without any of them missing an edge
+    /// meant for a different device.
+    ///
+    /// It replaces a 1 Hz `is_connected` poll in each slot task, which sat on top of the
+    /// connect latency this rewrite was about and would otherwise have been a visible
+    /// fraction of what remains.
+    connection_changed: Watch<CriticalSectionRawMutex, (), CONNECTION_WATCHERS>,
 }
 
 impl<'a, C: Controller, P: PacketPool> BleConnectionManager<'a, C, P> {
@@ -302,7 +507,32 @@ impl<'a, C: Controller, P: PacketPool> BleConnectionManager<'a, C, P> {
             central: RefCell::new(Some(central)),
             shared: RefCell::new(BleConnectionManagerShared::new()),
             scan_request: Signal::new(),
+            wanted_changed: Signal::new(),
+            idle_request: Signal::new(),
+            idle_granted: Signal::new(),
+            idle_release: Signal::new(),
+            connection_changed: Watch::new(),
         }
+    }
+
+    /// Hold the radio's central role idle across `f`.
+    ///
+    /// Drops any outstanding connect, waits for [`Self::run`] to confirm it is idle, runs
+    /// `f`, then releases. See [`Self::idle_request`] for why bond installation needs this;
+    /// nothing else should.
+    ///
+    /// The cost lands entirely on the pairing path -- bond installs are rare and
+    /// event-driven -- so this does not reintroduce the latency the loop was rewritten to
+    /// remove.
+    pub async fn with_radio_idle<F, R>(&self, f: F) -> R
+    where
+        F: AsyncFnOnce() -> R,
+    {
+        self.idle_request.signal(());
+        self.idle_granted.wait().await;
+        let result = f().await;
+        self.idle_release.signal(());
+        result
     }
 
     /// Ask for a discovery scan.
@@ -315,20 +545,18 @@ impl<'a, C: Controller, P: PacketPool> BleConnectionManager<'a, C, P> {
     }
 
     /// Get a manager handle
+    ///
+    /// The only way to build one. There used to be a `shared_state`/`from_shared` pair
+    /// alongside this, for callers holding the `RefCell` but not the manager; nothing ever
+    /// used them, and a handle now needs the `wanted_changed` signal as well as the shared
+    /// state, which that pair could not supply.
     pub fn handle(&'a self) -> ManagerHandle<'a, C, P> {
         ManagerHandle {
             shared: &self.shared,
+            wanted_changed: &self.wanted_changed,
+            connection_changed: &self.connection_changed,
             _phantom: core::marker::PhantomData,
         }
-    }
-
-    /// Get a reference to the shared state RefCell
-    ///
-    /// This allows creating ManagerHandles from a shared reference to the RefCell,
-    /// which is useful when the connection manager needs to be borrowed mutably
-    /// for run() while handles are used in other tasks.
-    pub fn shared_state(&'a self) -> &'a RefCell<BleConnectionManagerShared<'a, P>> {
-        &self.shared
     }
 
     /// Main connection manager loop
@@ -337,6 +565,41 @@ impl<'a, C: Controller, P: PacketPool> BleConnectionManager<'a, C, P> {
     /// It owns Central and performs all connection operations -- including discovery
     /// scans, which cannot happen anywhere else: `Scanner::new` consumes the `Central`,
     /// and this loop holds it borrowed across every `connect` await.
+    ///
+    /// # One outstanding connect, not a poll
+    ///
+    /// Every wanted address goes into a *single* `LE Create Connection` with the
+    /// controller's filter accept list in force, and it is left outstanding with no
+    /// timeout. The controller scans and connects on its own; this loop hears nothing
+    /// until a link exists. That is what every general-purpose host does -- BlueZ's
+    /// auto-connect, Android's `connectGatt(autoConnect = true)`, CoreBluetooth's
+    /// `connectPeripheral:` -- and it is the difference between catching a peripheral on
+    /// its first advertisement and catching it on the next pass that happens to be looking
+    /// for it.
+    ///
+    /// **What this replaced, and why the constants moved.** The previous loop tried each
+    /// address in turn, with an accept list holding one device and a ten-second
+    /// `with_timeout` around each attempt, then a two-second cooldown and a one-second
+    /// sleep. The cost was not the timeout but the exclusivity: while an attempt for one
+    /// device was in flight the accept list named only that device, so every *other*
+    /// peripheral was invisible to the radio for up to ten seconds at a time -- and a
+    /// device four places down the list could be half a minute from being tried without
+    /// anything having failed. Switching a scale on during someone else's attempt cost the
+    /// remainder of it.
+    ///
+    /// The radio does no more work than before: attempts were already serial, so only one
+    /// scan ever ran at a time. What changes is that a scan window can now match *any*
+    /// wanted device instead of exactly one, which is the same airtime for several times
+    /// the chance of a hit. Expected time from power-on to connected is now roughly one
+    /// [`SCAN_INTERVAL`], which finally makes that constant mean what its own
+    /// documentation claims.
+    ///
+    /// Three things consequently no longer exist: the per-attempt timeout (there is
+    /// nothing to time out -- an attempt that is waiting is working), the post-failure
+    /// cooldown (there are no repeated failures to damp), and the inter-pass sleep. What
+    /// remains is [`HOUSEKEEPING_INTERVAL`], which only looks for dropped links, and
+    /// [`CONNECT_RETRY_INTERVAL`], which only applies when the controller *refuses* a
+    /// command.
     pub async fn run<S: ScanSink>(&self, sink: &S) -> !
     where
         C: ControllerCmdSync<LeSetScanParams> + ControllerCmdSync<LeSetScanEnable>,
@@ -350,178 +613,196 @@ impl<'a, C: Controller, P: PacketPool> BleConnectionManager<'a, C, P> {
                 continue;
             }
 
-            // Collect devices that need connection (quickly borrow shared state)
-            let to_connect: Vec<BdAddr, 8> = {
-                let shared = self.shared.borrow();
-                let mut addrs = Vec::new();
-                let now = embassy_time::Instant::now();
-                for (address, state) in shared.devices.iter() {
-                    // Check if enough time has passed since last disconnect (cooldown period)
-                    let cooldown_ok = if let Some(last_disconnect) = state.last_disconnect {
-                        now.duration_since(last_disconnect) >= Duration::from_secs(2)
-                    } else {
-                        true
-                    };
+            // Bond installation needs the radio's central role genuinely idle; see
+            // `idle_request`. Checked here, where nothing is borrowed, so the window is
+            // simply a stretch of this loop not running rather than a cancellation.
+            if self.idle_request.try_take().is_some() {
+                defmt::info!("[ble] pausing connections for a bond install");
+                self.shared.borrow_mut().clear_connecting();
+                self.idle_granted.signal(());
+                self.idle_release.wait().await;
+                defmt::info!("[ble] resuming connections");
+                continue;
+            }
 
-                    if state.maintain_connection
-                        && state.connection.is_none()
-                        && state.state != ConnectionState::Connecting
-                        && cooldown_ok
-                    {
-                        let _ = addrs.push(*address);
-                    }
+            // Drop links the controller has already torn down, so they rejoin the wanted
+            // set below rather than waiting for the next tick.
+            if self.shared.borrow_mut().sweep_disconnected() {
+                self.connection_changed.sender().send(());
+            }
+
+            let wanted = self.shared.borrow().wanted_addresses();
+
+            if wanted.is_empty() {
+                // Everything that wants a link has one. Park until that stops being true,
+                // rather than waking on a timer to re-establish it.
+                //
+                // `idle_request` is one of the arms because this is a genuinely unbounded
+                // wait: without it, a bond install arriving while every peripheral was
+                // connected would wait for a device to disconnect before being served,
+                // which on a healthy machine is never.
+                self.shared.borrow_mut().clear_connecting();
+                match select3(
+                    self.wanted_changed.wait(),
+                    self.scan_request.wait(),
+                    self.idle_request.wait(),
+                )
+                .await
+                {
+                    Either3::First(()) => {}
+                    // Re-signalled rather than serviced here, so that the top of the loop
+                    // stays the only place a scan is started -- and likewise the only place
+                    // an idle window is opened.
+                    Either3::Second(request) => self.scan_request.signal(request),
+                    Either3::Third(()) => self.idle_request.signal(()),
                 }
-                addrs
+                continue;
+            }
+
+            // Both address kinds per device, for the reason the single-address version
+            // gave: an association may predate the `address_random` flag, so which kind a
+            // device advertises with is not always known. trouble-host turns a list of more
+            // than one entry into a real accept-list filter, which is exactly what is
+            // wanted here -- and note that the old code already relied on that, since two
+            // kinds of one address is itself a list of two.
+            let mut accept_list: Vec<Address, MAX_ACCEPT_LIST_ENTRIES> = Vec::new();
+            let mut listed: Vec<BdAddr, 8> = Vec::new();
+            for address in wanted.iter() {
+                let public = Address { kind: AddrKind::PUBLIC, addr: *address };
+                let random = Address { kind: AddrKind::RANDOM, addr: *address };
+                if accept_list.push(public).is_err() || accept_list.push(random).is_err() {
+                    defmt::error!(
+                        "Accept list full at {} entries; {} and any device after it will not be connected",
+                        MAX_ACCEPT_LIST_ENTRIES,
+                        address
+                    );
+                    break;
+                }
+                let _ = listed.push(*address);
+            }
+
+            let config = ConnectConfig {
+                connect_params: Default::default(),
+                scan_config: ScanConfig {
+                    active: false,
+                    filter_accept_list: &accept_list,
+                    interval: SCAN_INTERVAL,
+                    window: SCAN_WINDOW,
+                    ..Default::default()
+                },
             };
 
-            // When this pass started trying to connect. Each attempt reports how long it
-            // waited from here, which is what makes the serialization visible: the
-            // addresses are tried one at a time and each may take ten seconds.
-            let pass_start = embassy_time::Instant::now();
+            {
+                let mut shared = self.shared.borrow_mut();
+                shared.clear_connecting();
+                shared.mark_connecting(&listed);
+            }
+            defmt::info!("[ble] connecting, {} device(s) in the accept list", listed.len());
+            for address in listed.iter() {
+                sink.connect_attempt(*address);
+            }
 
-            // Try to connect to each device (Central is owned by self, no borrow issues!)
-            for address in to_connect.iter() {
-                // Mark as connecting
+            // Held across the whole attempt, exactly as before. This is still what forces
+            // `run_scan` to live in this loop: while a connect is outstanding, nothing else
+            // can borrow the `Central`. It is dropped on every path out of the inner loop,
+            // which is what lets the next pass hand it to the scanner.
+            let mut central = self.central.borrow_mut();
+            let Some(central) = central.as_mut() else {
+                defmt::error!("[ble] no central available; connection loop cannot run");
+                Timer::after(HOUSEKEEPING_INTERVAL).await;
+                continue;
+            };
+
+            // Pinned so the attempt survives a housekeeping tick. This is the point of the
+            // rewrite: a tick that finds nothing changed returns to waiting on the *same*
+            // outstanding connect rather than cancelling and re-issuing one, so the
+            // controller keeps listening without interruption.
+            //
+            // Dropping this future is trouble-host's supported cancellation: `connect`
+            // installs an `OnDrop` that cancels the connection command state, which the
+            // control runner turns into `LeCreateConnCancel`.
+            let mut connect = core::pin::pin!(central.connect(&config));
+
+            loop {
+                match select4(
+                    connect.as_mut(),
+                    self.scan_request.wait(),
+                    self.wanted_changed.wait(),
+                    Timer::after(HOUSEKEEPING_INTERVAL),
+                )
+                .await
                 {
-                    let mut shared = self.shared.borrow_mut();
-                    if let Some(state) = shared.devices.get_mut(address) {
-                        defmt::info!("Attempting to connect to device {}", address);
-                        state.state = ConnectionState::Connecting;
-                    }
-                }
-                sink.connect_attempt(*address, pass_start.elapsed());
-
-                // Create connection configuration
-                let config = ConnectConfig {
-                    connect_params: Default::default(),
-                    scan_config: ScanConfig {
-                        active: false,
-                        // trouble 0.7 takes `Address` here rather than the
-                        // `(AddrKind, &BdAddr)` pairs 0.6 wanted. Both kinds are still
-                        // offered for the same reason as before: an association may predate
-                        // the `address_random` flag, so which kind a device advertises with
-                        // is not always known.
-                        filter_accept_list: &[
-                            Address { kind: AddrKind::PUBLIC, addr: *address },
-                            Address { kind: AddrKind::RANDOM, addr: *address },
-                        ],
-                        interval: SCAN_INTERVAL,
-                        window: SCAN_WINDOW,
-                        ..Default::default()
-                    },
-                };
-
-                // Attempt connection - no borrow held during async operation!
-                //
-                // Raced against a scan request, and the race is what makes "scan"
-                // responsive. Each attempt runs for up to ten seconds, and with four
-                // peripherals switched off the loop would otherwise take forty seconds to
-                // reach the check at the top -- long enough that a user presses the button
-                // again, and again.
-                //
-                // Dropping the `connect` future is trouble-host's supported cancellation:
-                // `Central::connect` installs an `OnDrop` that cancels the connection
-                // command state, which the control runner turns into `LeCreateConnCancel`.
-                defmt::info!("Calling central.connect() for {}", address);
-                // The guard is bound rather than left as a temporary, and it is held
-                // across the await either way -- it always was, when this was a single
-                // `with_timeout(..).await` expression. That is the fact that forces
-                // `run_scan` to live in this loop: for the whole of a connect attempt,
-                // nothing else can borrow the `Central`.
-                //
-                // Dropped at the end of this iteration, including on the `break` below,
-                // which is what lets the next pass hand it to the scanner.
-                let mut central = self.central.borrow_mut();
-                let attempt = embassy_time::with_timeout(
-                    Duration::from_secs(10),
-                    central.as_mut().expect("Central should exist").connect(&config),
-                );
-
-                let result = match select(attempt, self.scan_request.wait()).await {
-                    Either::First(result) => result,
-                    Either::Second(request) => {
-                        defmt::info!("Scan requested; abandoning the connect attempt for {}", address);
-                        sink.connect_abandoned(*address);
+                    Either4::First(Ok(connection)) => {
+                        // Which device answered is not known until the link exists, because
+                        // the attempt covered several.
+                        if let Some((address, waited)) =
+                            self.shared.borrow_mut().store_connection(connection)
                         {
-                            let mut shared = self.shared.borrow_mut();
-                            if let Some(state) = shared.devices.get_mut(address) {
-                                // Start the cooldown, exactly as a failed attempt does.
-                                // Without it this device would be retried immediately
-                                // after the scan, with no gap.
-                                state.state = ConnectionState::Disconnected;
-                                state.last_disconnect = Some(embassy_time::Instant::now());
+                            sink.connected(address, waited);
+                            // Wakes the slot task for whichever device this was, which is
+                            // otherwise waiting with no reason to look.
+                            self.connection_changed.sender().send(());
+                        }
+                        break;
+                    }
+                    Either4::First(Err(e)) => {
+                        match &e {
+                            BleHostError::BleHost(inner) => {
+                                defmt::warn!("[ble] connect failed: {:?}", inner);
+                                sink.attempt_failed(Some(inner));
+                            }
+                            _ => {
+                                defmt::warn!("[ble] connect failed: controller error");
+                                sink.attempt_failed(None);
                             }
                         }
-                        // Put it back rather than acting on it here: the top of the loop
-                        // is the one place that runs a scan, and duplicating that would
-                        // mean two sites that have to agree about the `Central`.
+                        for address in listed.iter() {
+                            sink.connect_error(*address);
+                        }
+                        // The one place a delay is still warranted: a refused command
+                        // re-issued immediately would spin. A connect that is merely
+                        // waiting never reaches here.
+                        Timer::after(CONNECT_RETRY_INTERVAL).await;
+                        break;
+                    }
+                    Either4::Second(request) => {
+                        defmt::info!("[ble] scan requested; abandoning the connect attempt");
+                        for address in listed.iter() {
+                            sink.connect_abandoned(*address);
+                        }
                         self.scan_request.signal(request);
                         break;
                     }
-                };
+                    Either4::Third(()) => {
+                        defmt::info!("[ble] wanted set changed; rebuilding the accept list");
+                        sink.connect_restarted();
+                        break;
+                    }
+                    Either4::Fourth(()) => {
+                        // Peeked, not taken: the outer loop is the only place that opens an
+                        // idle window, and it needs the signal still standing when it gets
+                        // there. Checked here at all because this inner loop is otherwise
+                        // unbounded -- a connect waiting for a peripheral that never appears
+                        // never completes, and a tick that finds nothing simply waits again,
+                        // so without this a bond install would block until some unrelated
+                        // device happened to connect or drop.
+                        if self.idle_request.signaled() {
+                            break;
+                        }
 
-                // Store result
-                {
-                    let mut shared = self.shared.borrow_mut();
-                    if let Some(state) = shared.devices.get_mut(address) {
-                        match result {
-                            Ok(Ok(connection)) => {
-                                defmt::info!("Successfully connected to device {}", address);
-                                state.connection = Some(connection);
-                                state.state = ConnectionState::Connected;
-                            }
-                            // A failed attempt starts the cooldown too, not just a
-                            // dropped connection. Without this, `last_disconnect` stays
-                            // `None` for a device that has never connected, the cooldown
-                            // check reads that as "ready", and the loop retries with no
-                            // gap at all -- so a scale that is simply switched off keeps
-                            // this radio scanning essentially without pause.
-                            //
-                            // That is not free on an ESP32-C6: Wi-Fi and BLE share one
-                            // 2.4 GHz antenna, and every scan window is time the Wi-Fi
-                            // side cannot transmit or receive in. Retrying instantly is
-                            // also the case where retrying is *least* likely to help,
-                            // since nothing has changed since the last attempt.
-                            Ok(Err(_e)) => {
-                                defmt::warn!("Failed to connect to device {}", address);
-                                sink.connect_error(*address);
-                                state.state = ConnectionState::Disconnected;
-                                state.last_disconnect = Some(embassy_time::Instant::now());
-                            }
-                            Err(_) => {
-                                defmt::warn!("Connection timeout for device {}", address);
-                                sink.connect_timed_out(*address);
-                                state.state = ConnectionState::Disconnected;
-                                state.last_disconnect = Some(embassy_time::Instant::now());
-                            }
+                        // A dropped link is the only thing a tick can discover, and it is
+                        // also the only thing that makes this accept list stale. Anything
+                        // else and the attempt continues untouched.
+                        if self.shared.borrow_mut().sweep_disconnected() {
+                            self.connection_changed.sender().send(());
+                            sink.connect_restarted();
+                            break;
                         }
                     }
                 }
             }
 
-            // Check for disconnections and clean up
-            {
-                let mut shared = self.shared.borrow_mut();
-                for (_address, state) in shared.devices.iter_mut() {
-                    // Check if connection is still alive
-                    let should_clear = if let Some(ref conn) = state.connection {
-                        !conn.is_connected()
-                    } else {
-                        false
-                    };
-
-                    if should_clear {
-                        defmt::info!("Device {} disconnected, cleaning up", state.address);
-                        // Drop the connection to release the refcount
-                        state.connection = None;
-                        state.state = ConnectionState::Disconnected;
-                        state.last_disconnect = Some(embassy_time::Instant::now());
-                    }
-                }
-            }
-
-            // Sleep between maintenance cycles
-            Timer::after(Duration::from_millis(1000)).await;
+            self.shared.borrow_mut().clear_connecting();
         }
     }
 
@@ -554,7 +835,9 @@ impl<'a, C: Controller, P: PacketPool> BleConnectionManager<'a, C, P> {
         let config = ScanConfig {
             active: request.active,
             // Empty, which trouble-host turns into `BasicUnfiltered` -- the opposite of
-            // the connect path above, which filters to a single address.
+            // the connect path above, which filters to exactly the devices being waited
+            // for. Discovery is looking for peripherals nobody has associated yet, so it
+            // has no list to filter on.
             filter_accept_list: &[],
             interval: DISCOVERY_SCAN_INTERVAL,
             window: DISCOVERY_SCAN_WINDOW,

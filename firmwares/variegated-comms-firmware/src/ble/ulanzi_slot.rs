@@ -117,14 +117,17 @@ pub async fn ulanzi_input_loop(
         let device = handle.register_device(address);
 
         if !device.is_connected().await {
-            Timer::after(Duration::from_secs(1)).await;
+            // Blocks rather than polling once a second; see
+            // `DeviceHandle::wait_until_connected`.
+            device.wait_until_connected().await;
             continue;
         }
 
         // An owned `Connection`, because everything below holds it across awaits --
         // `with_connection` takes a synchronous closure and cannot.
         let Some(connection) = device.clone_connection() else {
-            Timer::after(Duration::from_secs(1)).await;
+            // The link dropped between the check above and here. No delay needed: the next
+            // pass finds it disconnected and blocks in `wait_until_connected`.
             continue;
         };
 
@@ -168,7 +171,9 @@ pub async fn ulanzi_input_loop(
 
         super::status::set_slot_connected(slot, false);
         log_info!("Ulanzi slot {}: disconnected", slot);
-        Timer::after(Duration::from_secs(5)).await;
+        // No backoff on a clean disconnect: the top of the loop blocks until the manager
+        // has the link up again. The two five-second waits above stay, because both follow
+        // a *failure* that will repeat if retried immediately.
     }
 }
 

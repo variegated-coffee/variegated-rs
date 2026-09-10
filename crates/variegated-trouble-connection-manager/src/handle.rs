@@ -1,29 +1,33 @@
 use core::cell::RefCell;
 use core::marker::PhantomData;
+use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
+use embassy_sync::signal::Signal;
+use embassy_sync::watch::Watch;
 use trouble_host::prelude::*;
 use trouble_host::PacketPool;
 
-use crate::manager::BleConnectionManagerShared;
+use crate::manager::{BleConnectionManagerShared, CONNECTION_WATCHERS};
 use crate::types::ConnectionState;
+
+/// The watch a [`DeviceHandle`] waits on. See `BleConnectionManager::connection_changed`.
+type ConnectionWatch = Watch<CriticalSectionRawMutex, (), CONNECTION_WATCHERS>;
 
 /// Handle to interact with the connection manager
 pub struct ManagerHandle<'a, C: Controller, P: PacketPool> {
     pub(crate) shared: &'a RefCell<BleConnectionManagerShared<'a, P>>,
+    /// Raised on every change to which devices want a link.
+    ///
+    /// The manager's loop keeps one connect outstanding indefinitely, so it has no moment
+    /// at which it would re-read the device table on its own; without this, a device
+    /// registered while an attempt was in flight would wait behind an accept list that
+    /// predates it. See `BleConnectionManager::wanted_changed`.
+    pub(crate) wanted_changed: &'a Signal<CriticalSectionRawMutex, ()>,
+    /// See `BleConnectionManager::connection_changed`.
+    pub(crate) connection_changed: &'a ConnectionWatch,
     pub(crate) _phantom: PhantomData<C>,
 }
 
 impl<'a, C: Controller, P: PacketPool> ManagerHandle<'a, C, P> {
-    /// Create a ManagerHandle from a shared state reference
-    ///
-    /// This allows creating handles when you have access to the shared state
-    /// but the connection manager is borrowed mutably elsewhere (e.g., for run()).
-    pub fn from_shared(shared: &'a RefCell<BleConnectionManagerShared<'a, P>>) -> Self {
-        Self {
-            shared,
-            _phantom: PhantomData,
-        }
-    }
-
     /// Register a device with the connection manager
     ///
     /// Returns a DeviceHandle that can be used to interact with the specific device.
@@ -31,6 +35,8 @@ impl<'a, C: Controller, P: PacketPool> ManagerHandle<'a, C, P> {
         DeviceHandle {
             address,
             shared: self.shared,
+            wanted_changed: self.wanted_changed,
+            connection_changed: self.connection_changed,
             _phantom: PhantomData,
         }
     }
@@ -43,6 +49,7 @@ impl<'a, C: Controller, P: PacketPool> ManagerHandle<'a, C, P> {
     /// for callers that know an address but never held a handle for it.
     pub fn unregister_device(&self, address: BdAddr) {
         self.shared.borrow_mut().remove_device(address);
+        self.wanted_changed.signal(());
     }
 
     /// Every address currently in the device table, for auditing against the caller's
@@ -57,6 +64,8 @@ impl<'a, C: Controller, P: PacketPool> Clone for ManagerHandle<'a, C, P> {
     fn clone(&self) -> Self {
         Self {
             shared: self.shared,
+            wanted_changed: self.wanted_changed,
+            connection_changed: self.connection_changed,
             _phantom: PhantomData,
         }
     }
@@ -66,6 +75,10 @@ impl<'a, C: Controller, P: PacketPool> Clone for ManagerHandle<'a, C, P> {
 pub struct DeviceHandle<'a, C: Controller, P: PacketPool> {
     pub(crate) address: BdAddr,
     pub(crate) shared: &'a RefCell<BleConnectionManagerShared<'a, P>>,
+    /// See [`ManagerHandle::wanted_changed`].
+    pub(crate) wanted_changed: &'a Signal<CriticalSectionRawMutex, ()>,
+    /// See `BleConnectionManager::connection_changed`.
+    pub(crate) connection_changed: &'a ConnectionWatch,
     pub(crate) _phantom: PhantomData<C>,
 }
 
@@ -76,8 +89,14 @@ impl<'a, C: Controller, P: PacketPool> DeviceHandle<'a, C, P> {
     /// - Attempt to connect when the device is discovered/available
     /// - Automatically reconnect if the connection is lost
     pub async fn set_maintain_connection(&self, maintain: bool) {
-        let mut shared = self.shared.borrow_mut();
-        shared.set_maintain_connection(self.address, maintain);
+        {
+            let mut shared = self.shared.borrow_mut();
+            shared.set_maintain_connection(self.address, maintain);
+        }
+        // Scoped above, so the borrow is released before the manager's loop wakes: it takes
+        // the same `RefCell` the moment it is signalled, and a `Signal` wakes its waiter
+        // synchronously.
+        self.wanted_changed.signal(());
     }
 
     /// Undo the registration: stop maintaining this device, drop its link, and free its
@@ -93,6 +112,7 @@ impl<'a, C: Controller, P: PacketPool> DeviceHandle<'a, C, P> {
     /// own `borrow_mut` across a yield.
     pub fn release(&self) {
         self.shared.borrow_mut().remove_device(self.address);
+        self.wanted_changed.signal(());
     }
 
     /// Get the current connection state for this device
@@ -104,6 +124,35 @@ impl<'a, C: Controller, P: PacketPool> DeviceHandle<'a, C, P> {
     /// Check if this device is currently connected
     pub async fn is_connected(&self) -> bool {
         self.get_connection_state().await == ConnectionState::Connected
+    }
+
+    /// Block until this device has a link, however long that takes.
+    ///
+    /// Replaces the 1 Hz `is_connected` poll each slot task used to run while its
+    /// peripheral was down. That poll was harmless in isolation -- it touches no radio --
+    /// but it added up to a second on top of every reconnect, which was invisible next to
+    /// the ten-second connect attempts it waited behind and is not invisible next to what
+    /// replaced them.
+    ///
+    /// Level-checked on every wake rather than driven by an event carrying an address.
+    /// One `Watch` therefore serves every slot: a wake meant for another device costs one
+    /// re-read and nothing else, and no waiter can miss an edge that arrived while it was
+    /// not looking, which is the failure mode a per-device event queue would have.
+    ///
+    /// Returns immediately if the device is already connected.
+    pub async fn wait_until_connected(&self) {
+        // Taken before the first check, so a connection established between the check and
+        // the subscription cannot be missed.
+        let mut receiver = self
+            .connection_changed
+            .receiver()
+            .expect("the connection watch is sized for every slot");
+        loop {
+            if self.is_connected().await {
+                return;
+            }
+            receiver.changed().await;
+        }
     }
 
     /// Get the BLE address of this device
@@ -146,6 +195,8 @@ impl<'a, C: Controller, P: PacketPool> Clone for DeviceHandle<'a, C, P> {
         Self {
             address: self.address,
             shared: self.shared,
+            wanted_changed: self.wanted_changed,
+            connection_changed: self.connection_changed,
             _phantom: PhantomData,
         }
     }
