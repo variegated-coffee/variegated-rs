@@ -66,6 +66,7 @@ variegated-timekeeping = { version = "0.1.0", path = "../../crates/variegated-ti
 variegated-rp235x-atomic-raw-mutex = { version = "0.1.0", path = "../../crates/variegated-rp235x-atomic-raw-mutex", features = ["defmt"] }
 variegated-menu = { version = "0.1.0", path = "../../crates/variegated-menu", features = ["defmt"] }
 variegated-machine-menu = { version = "0.1.0", path = "../../crates/variegated-machine-menu", features = ["defmt"] }
+variegated-menu-content = { version = "0.1.0", path = "../../crates/variegated-menu-content", features = ["defmt"] }
 variegated-buttons = { version = "0.1.0", path = "../../crates/variegated-buttons", features = ["defmt"] }
 # The five machine panels, the status strip and the overlays. Optional for the same reason
 # `u8g2-fonts` is: a build without `tft-display` has nothing to draw them on.

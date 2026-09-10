@@ -27,7 +27,11 @@ pub mod flash;
 pub mod routine;
 pub mod routine_annotations;
 pub mod routine_prerequisites;
-pub mod scale_calibration;
+// `scale_calibration` moved to `variegated-menu-content` with the menu tree it exists for.
+// Nothing here ever called it -- every input is a `variegated-controller-types` type and the
+// only consumer was the panel -- and leaving it would have meant the menu crate depending on
+// this one for two function calls, which costs a host test binary three `embassy-time`
+// link-time providers.
 pub mod routine_progress;
 pub mod settings;
 // Ungated, unlike the controller below: the mode table is pure and its interesting property

@@ -826,6 +826,7 @@ impl ButtonEventHandler {
             false,
             self.menu_config,
             self.panel_origin,
+            crate::menu::PANEL_ORIGIN_MAX,
             self.panel_data_points,
         )
         .improv;
@@ -839,6 +840,7 @@ impl ButtonEventHandler {
             self.wifi_request.is_some(),
             self.menu_config,
             self.panel_origin,
+            crate::menu::PANEL_ORIGIN_MAX,
             self.panel_data_points,
         );
 

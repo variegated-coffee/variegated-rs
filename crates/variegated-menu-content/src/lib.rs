@@ -35,5 +35,12 @@
 #![warn(missing_docs)]
 
 pub mod profile;
+pub mod scale_calibration;
+pub mod tree;
 
 pub use profile::{EditorAction, Machine, MenuProfile};
+pub use scale_calibration::ScaleCalibration;
+pub use tree::{
+    EditorState, Menu, MenuActivation, MenuConfig, MenuContext, MenuData, MenuFetch, MenuId,
+    MenuItem, MenuItemKind, MenuKind, MenuRow, MenuValue, WifiInfo, MENU_MAX_DEPTH,
+};

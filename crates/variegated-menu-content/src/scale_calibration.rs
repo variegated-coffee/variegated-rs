@@ -45,10 +45,17 @@
 //!   are drawn and greyed, the same way an unrunnable routine is, because "switch the scale
 //!   on" is a fix and the row is where that gets said.
 //!
-//! Pure, and here rather than in a firmware for the reason [`crate::routine_prerequisites`]
-//! gives: three callers on the GS3 alone -- the button task and both renderers -- and they
-//! must agree, because this decides how many rows the Scale submenu *has*. Two sides
-//! disagreeing about that is a selection index pointing at different rows on each.
+//! Pure, and here rather than in a firmware because three callers on the GS3 alone -- the
+//! button task and both renderers -- must agree, since this decides how many rows the Scale
+//! submenu *has*. Two sides disagreeing about that is a selection index pointing at different
+//! rows on each.
+//!
+//! It moved here from `variegated-controller-lib` when the tree did, and the move is the
+//! whole reason [`crate::tree::MenuData`] can hold a [`ScaleCalibration`] rather than a
+//! duplicate tri-state. That crate never used it: every input is a
+//! [`variegated_controller_types`] type and the only consumer was ever the menu. Reaching
+//! back for it would have cost this crate an unconditional `embassy-time`, and with it three
+//! link-time providers in a test binary that draws no pixels and reads no clock.
 
 use variegated_controller_types::{MachineDefinition, PeripheralStatus, PeripheralType};
 

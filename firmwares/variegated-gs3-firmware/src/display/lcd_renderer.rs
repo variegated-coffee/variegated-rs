@@ -443,6 +443,11 @@ impl LcdDisplayState {
             // row that vanished on one of the two panels would be worse than one that can
             // only be read there.
             self.shared_state.panel_origin(),
+            // The travel, from the crate that owns the TFT's geometry. It reaches the shared
+            // menu as a value for the reason `menu::PANEL_ORIGIN_MAX` gives, and this panel
+            // supplies the same one: the editors' range is a fact about the machine's other
+            // display, not about whichever one is drawing the row.
+            crate::menu::PANEL_ORIGIN_MAX,
             // The Display submenu appears here too, for the same reason: the menu's content
             // is shared, and a row that existed on one panel and not the other would be a
             // second tree to keep in step. What it gates is the TFT's routine screen -- this

@@ -5666,6 +5666,7 @@ dependencies = [
  "variegated-machine-menu",
  "variegated-mcp23017",
  "variegated-menu",
+ "variegated-menu-content",
  "variegated-nv3007",
  "variegated-rp235x-atomic-raw-mutex",
  "variegated-timekeeping",
