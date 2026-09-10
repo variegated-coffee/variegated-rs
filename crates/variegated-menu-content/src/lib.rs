@@ -1,0 +1,39 @@
+//! The menu tree and state machine both espresso panels drive.
+//!
+//! Three crates now sit between a button press and a pixel, and the split is worth stating
+//! because the previous two boundaries were drawn on the same principle:
+//!
+//! | layer | crate | knows about |
+//! |---|---|---|
+//! | navigation arithmetic | [`variegated_menu`] | rows, nothing else |
+//! | routine and value model | [`variegated_machine_menu`] | `Routine`, `ParameterUnit`, `ScheduleItem` |
+//! | **the tree, and what a row does** | **this crate** | which menus exist and what pressing a row means |
+//! | pixels | each firmware | that panel's fonts, colours and geometry |
+//!
+//! What lives here is everything both panels have to agree about and neither can test:
+//! neither firmware crate can host a test binary -- both set `test = false` and depend on
+//! `embassy-rp` -- so a menu tree written inside one of them is verified by pressing
+//! buttons on a machine. That is how the Silvia acquired a `Routines` row that exits its
+//! whole input loop, leaving the encoder dead until the machine is power-cycled.
+//!
+//! # Per-machine differences are a value, never a cargo feature
+//!
+//! Both espresso firmwares are in the workspace's `default-members`, so a bare `cargo
+//! build` compiles both in **one** cargo invocation -- and resolver 2 unifies features
+//! across an invocation's graph. A `gs3` / `silvia` feature pair on this crate would
+//! therefore compile one copy with both enabled and link it into both binaries, each
+//! machine getting the other's rows. `scripts/build-firmware.sh` passes `-p` per
+//! configuration and would not see it; only a plain `cargo build` would produce the broken
+//! artifact, and it would produce it silently.
+//!
+//! So the machine is a [`profile::Machine`] value the firmware passes in, and
+//! [`profile::visible_on`] is a `const fn` of it with no `cfg!` anywhere -- a property the
+//! tests pin, because it is the kind of thing that gets "optimised" back into a `#[cfg]`
+//! by someone who has not read this paragraph.
+
+#![no_std]
+#![warn(missing_docs)]
+
+pub mod profile;
+
+pub use profile::{EditorAction, Machine, MenuProfile};

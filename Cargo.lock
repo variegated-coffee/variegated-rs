@@ -5804,6 +5804,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "variegated-menu-content"
+version = "0.1.0"
+dependencies = [
+ "defmt 1.1.1",
+ "heapless 0.9.3",
+ "variegated-controller-types",
+ "variegated-machine-menu",
+ "variegated-menu",
+]
+
+[[package]]
 name = "variegated-nau7802"
 version = "0.2.0"
 dependencies = [

@@ -122,6 +122,12 @@ run "variegated-menu" -p variegated-menu "$@"
 # them because neither firmware crate can host a test binary: both set `test = false` and
 # depend on `embassy-rp`. Moving that arithmetic into this crate is what made it checkable.
 run "variegated-machine-menu" -p variegated-machine-menu "$@"
+# The layer above that: the menu tree itself, the per-machine profile that shapes it, and
+# the state machine both panels drive. Here for the same reason as the two above -- neither
+# firmware can host a test binary -- but the stakes are higher, because this is where a
+# wrong row index rewrites the wrong schedule and where a full menu stack reads on the panel
+# as a dead button. Both machines' profiles are exercised by every walk in the suite.
+run "variegated-menu-content" -p variegated-menu-content "$@"
 # The GS3's panel: its geometry, type scale, palette, five states and shot trace.
 #
 # `--features fixtures` is not optional. The two assertions this suite exists for -- that no
