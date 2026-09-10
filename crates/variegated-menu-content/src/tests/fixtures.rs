@@ -175,6 +175,14 @@ impl Shape {
         }
     }
 
+    /// Change what the fitted scale can do, holding everything else still.
+    ///
+    /// For the tests that are about a list getting shorter: varying one answer is what makes
+    /// the two row sets comparable.
+    pub fn set_scale_calibration(&mut self, calibration: ScaleCalibration) {
+        self.scale_calibration = calibration;
+    }
+
     /// A storage index this shape's schedule list actually holds, if it holds any.
     pub fn a_schedule_index(&self) -> Option<u32> {
         self.schedules.as_ref()?.first().map(|row| row.index)

@@ -46,10 +46,12 @@ extern crate std;
 mod tests;
 
 pub mod profile;
+pub mod rows;
 pub mod scale_calibration;
 pub mod tree;
 
 pub use profile::{EditorAction, Machine, MenuProfile};
+pub use rows::{geometry_for, resolve, RowRef, RowSet, MAX_MENU_ROWS};
 pub use scale_calibration::ScaleCalibration;
 pub use tree::{
     EditorState, Menu, MenuActivation, MenuConfig, MenuContext, MenuData, MenuFetch, MenuId,

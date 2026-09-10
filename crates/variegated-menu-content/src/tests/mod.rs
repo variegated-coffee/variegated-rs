@@ -19,4 +19,5 @@
 
 mod fixtures;
 mod labels;
+mod rows;
 mod walk;

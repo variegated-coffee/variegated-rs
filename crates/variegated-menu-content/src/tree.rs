@@ -36,12 +36,12 @@ use variegated_controller_types::{
     RoutineIndex, Status, TemperatureType,
 };
 use variegated_machine_menu::{
-    boiler_temperature_adjustable, format_value, parameter_adjustable, parameter_geometry,
-    parameter_row, ParameterListChrome, ParameterRow, ParameterValues, RoutineRows, ScheduleChange,
-    ScheduleRow, ScheduleRows, TimeEdit, UnitStyle, VALUE_TEXT_LEN,
+    boiler_temperature_adjustable, format_value, parameter_adjustable, ParameterValues,
+    RoutineRows, ScheduleChange, ScheduleRow, ScheduleRows, TimeEdit, UnitStyle, VALUE_TEXT_LEN,
 };
 use variegated_menu::{Adjustable, ListGeometry, MenuStack};
 
+use crate::profile::MenuProfile;
 use crate::scale_calibration::ScaleCalibration;
 
 /// How deep the menu stack can go.
@@ -68,13 +68,11 @@ pub const MENU_VISIBLE_ROWS: usize = 4;
 /// different row on each side.
 pub const LIST_FUNCTION_ROUTINES: bool = false;
 
-/// This panel's parameter-screen chrome.
-///
-/// No back row: button 4 pops and the hint row on every menu screen says so, and on a
-/// four-row panel a row spent on "Back" is a routine the user cannot see. The Silvia draws
-/// one because a rotary encoder has no dedicated back control.
-const PARAMETER_CHROME: ParameterListChrome =
-    ParameterListChrome { back_row: false, visible_rows: MENU_VISIBLE_ROWS, wrap: true };
+// The parameter screen's chrome used to be declared here, as a `ParameterListChrome` that
+// this file and the Silvia's `rotary.rs` each wrote out by hand. It is now
+// `MenuProfile::parameter_chrome`, derived from the panel rather than restated beside it --
+// which is what stops the parameter screen and the rest of the menu from disagreeing about
+// how you leave a list on the same machine.
 
 /// Which menu a stack frame is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,7 +303,11 @@ impl MenuItemKind {
     }
 
     /// Whether this row is one of the two conditional scale calibration actions.
-    const fn is_calibration(self) -> bool {
+    /// Whether this row is one of the two the scale may not be able to perform.
+    ///
+    /// `pub(crate)` because `rows` is where a row's existence and its availability are both
+    /// decided now, and this is the question behind both.
+    pub(crate) const fn is_calibration(self) -> bool {
         matches!(self, Self::ScaleZeroCalibrate | Self::ScaleCalibrate100g)
     }
 }
@@ -354,7 +356,7 @@ const ROOT_ITEMS: &[MenuItem] = &[
 ///
 /// Time first, because it is the one that gets changed. Recurrence is here read-only so that
 /// someone about to move 07:30 can see it is the weekdays one before they do.
-const SCHEDULE_ITEM_ITEMS: &[MenuItem] = &[
+pub(crate) const SCHEDULE_ITEM_ITEMS: &[MenuItem] = &[
     MenuItem { label: "Time", kind: MenuItemKind::ScheduleTime },
     MenuItem { label: "Recurrence", kind: MenuItemKind::ScheduleRecurrence },
     MenuItem { label: "Enabled", kind: MenuItemKind::ScheduleEnabled },
@@ -398,21 +400,20 @@ const SETTINGS_ITEMS: &[MenuItem] = &[
 /// The distinction is **position, not permanence**, which is the thing that took two goes to
 /// get right here.
 ///
-/// The two calibration rows are *hidden* where the fitted scale cannot perform them, and that
-/// works because they are a **suffix**: [`scale_items`] returns a shorter subslice and every
-/// row above keeps its index. A row dropped from the middle would renumber the ones after it,
-/// and the button task and both renderers resolve a selection index against this list
-/// independently.
+/// The two calibration rows are *hidden* where the fitted scale cannot perform them. That
+/// used to require them to be a **suffix**, because three sides resolved a selection index
+/// against this table independently and a row dropped from the middle renumbered the rest;
+/// [`crate::rows::rows`] builds the list once now, so the position no longer decides what is
+/// possible.
 ///
-/// `Auto-timer` is in the middle, so it is *greyed* instead -- it reads `n/a` and refuses.
-/// That is also what MENU-STRUCTURE.md concluded for `Brew press` after trying the other way:
-/// "Hiding makes the Settings list change length under the user." Hiding it cost a second
-/// static table, and a second gated row in the middle would have cost four.
+/// `Auto-timer` is still *greyed* rather than hidden -- it reads `n/a` and refuses -- but by
+/// choice rather than by constraint. MENU-STRUCTURE.md's argument for `Brew press` holds on
+/// its own terms: "Hiding makes the Settings list change length under the user."
 ///
 /// `Auto-dose` is never greyed at all, because nothing can answer the question. Only BooKoo's
 /// Themis Ultra takes a dose, and no part of this firmware can tell an Ultra from a Themis
 /// Mini -- so the row is offered everywhere and the operator decides.
-const SCALE_ITEMS: &[MenuItem] = &[
+pub(crate) const SCALE_ITEMS: &[MenuItem] = &[
     MenuItem { label: "Auto-tare", kind: MenuItemKind::AutoTare },
     MenuItem { label: "Auto-timer", kind: MenuItemKind::AutoTimer },
     MenuItem { label: "Auto-dose", kind: MenuItemKind::AutoDose },
@@ -420,9 +421,6 @@ const SCALE_ITEMS: &[MenuItem] = &[
     MenuItem { label: "Zero cal", kind: MenuItemKind::ScaleZeroCalibrate },
     MenuItem { label: "Cal 100 g", kind: MenuItemKind::ScaleCalibrate100g },
 ];
-
-/// How many rows at the end of [`SCALE_ITEMS`] are the calibration pair.
-const SCALE_CALIBRATION_ROWS: usize = 2;
 
 /// Which optional data points the routine screen may draw. `ON` means shown.
 ///
@@ -489,27 +487,16 @@ const _: () = {
     }
 };
 
-/// The scale rows this machine has.
-///
-/// One row on a machine whose scale cannot calibrate, three where it can. **Hidden rather
-/// than greyed**, and that is the deliberate half: a scale that cannot zero-calibrate will
-/// never be able to, so a permanently disabled row is a control that can only ever
-/// disappoint. Contrast the scale merely being switched off, which *is* greyed -- that one
-/// has a fix, and the row is where it gets said.
-fn scale_items(data: &MenuData) -> &'static [MenuItem] {
-    if data.scale_calibration.is_offered() {
-        SCALE_ITEMS
-    } else {
-        &SCALE_ITEMS[..SCALE_ITEMS.len() - SCALE_CALIBRATION_ROWS]
-    }
-}
-
 /// The fixed rows of a menu, or an empty slice for one whose rows come from data.
-fn fixed_items(menu: MenuId, data: &MenuData) -> &'static [MenuItem] {
+///
+/// **The whole table, including rows this machine will not draw.** Filtering is
+/// [`crate::rows::rows`]' job now, one row at a time, which is what removed the rule that a
+/// hidden row had to be a suffix -- and with it `scale_items` and `SCALE_CALIBRATION_ROWS`.
+pub(crate) fn fixed_items(menu: MenuId) -> &'static [MenuItem] {
     match menu {
         MenuId::Root => ROOT_ITEMS,
         MenuId::Settings => SETTINGS_ITEMS,
-        MenuId::Scale => scale_items(data),
+        MenuId::Scale => SCALE_ITEMS,
         MenuId::WifiInfo => WIFI_INFO_ITEMS,
         MenuId::Display => DISPLAY_ITEMS,
         // `ScheduleItem` deliberately does not route through here. Its rows are
@@ -584,7 +571,7 @@ pub struct MenuData<'a> {
 
 impl MenuData<'_> {
     /// A parameter screen's row count is its routine's parameter count. Zero without one.
-    fn param_count(&self) -> usize {
+    pub(crate) fn param_count(&self) -> usize {
         self.routine.map_or(0, |r| r.parameters().len())
     }
 }
@@ -595,7 +582,7 @@ impl MenuData<'_> {
 /// way: the list has not been published yet, and the schedule was deleted from the web while
 /// its screen was open. Both leave a screen with no rows rather than a screen showing another
 /// schedule's values under this one's title.
-fn schedule_row<'a>(data: &MenuData<'a>, index: u32) -> Option<&'a ScheduleRow> {
+pub(crate) fn schedule_row<'a>(data: &MenuData<'a>, index: u32) -> Option<&'a ScheduleRow> {
     data.schedules?.iter().find(|row| row.index == index)
 }
 
@@ -747,133 +734,42 @@ pub enum MenuRow<'a> {
     },
 }
 
+/// This panel's profile, until each firmware supplies its own.
+///
+/// The three functions below keep the signatures the GS3's button task and both its renderers
+/// already call, so this move edits no call site. They are the GS3's view by construction --
+/// which is what they have always been -- and the profile becomes an argument when the Silvia
+/// arrives and there is a second answer.
+const PANEL: MenuProfile = MenuProfile::GS3;
+
 /// How many rows a menu has, including every piece of chrome.
 pub fn row_count(menu: MenuId, data: &MenuData) -> usize {
-    match menu {
-        MenuId::Root | MenuId::Settings | MenuId::Scale | MenuId::WifiInfo | MenuId::Display => {
-            fixed_items(menu, data).len()
-        }
-        MenuId::Routines => data.routines.map_or(0, |rows| rows.len()),
-        MenuId::Bluetooth => data.bluetooth.map_or(0, |list| list.len()),
-        // The parameters, then Run. A routine with no parameters still gets the screen, and
-        // it is one row long -- see `activate`.
-        MenuId::RoutineParameters(_) => data.param_count() + 1,
-        MenuId::Schedules => data.schedules.map_or(0, |rows| rows.len()),
-        // Three rows, but only once the schedule is actually there. A schedule deleted from
-        // the web while its screen is open leaves an empty list rather than three rows
-        // reading another schedule's values.
-        MenuId::ScheduleItem(index) => {
-            if schedule_row(data, index).is_some() { SCHEDULE_ITEM_ITEMS.len() } else { 0 }
-        }
-        // An editor has no rows.
-        MenuId::EditParameter { .. }
-        | MenuId::EditBrewTemperature
-        | MenuId::EditSteamTemperature
-        | MenuId::EditBrewTarget
-        | MenuId::EditPanelOriginX
-        | MenuId::EditPanelOriginY
-        | MenuId::EditScheduleTime(_) => 0,
-    }
+    crate::rows::rows(menu, data, &PANEL).len()
 }
 
 /// The list geometry for a menu, so the button task and the renderers cannot disagree.
 pub fn geometry(menu: MenuId, data: &MenuData) -> ListGeometry {
-    match menu {
-        MenuId::RoutineParameters(_) => parameter_geometry(data.param_count(), PARAMETER_CHROME),
-        _ => ListGeometry {
-            total_rows: row_count(menu, data),
-            visible_rows: MENU_VISIBLE_ROWS,
-            // One physical button per direction: clamped, button 1 would do nothing on the
-            // first row, and a button that does nothing reads as a broken machine.
-            wrap: true,
-        },
-    }
+    crate::rows::geometry_for(&crate::rows::rows(menu, data, &PANEL), &PANEL)
 }
 
-/// The row at `index`, or `None` past the end.
+/// The row at `index`.
+///
+/// `None` past the end, **except on a parameter screen**, where anything past the last
+/// parameter saturates to the run row. That is deliberate and the reason is easy to miss:
+/// `ListNav::reconcile` clamps a stale selection, but only on a *move*, so between a routine
+/// list being re-fetched and the next press, an activation can read a selection past the end
+/// of the new list. Without the saturation that press resolves to nothing and the button is
+/// dead; with it, the press runs the routine the user was looking at.
+///
+/// It is written here rather than inherited from `parameter_row`'s arithmetic, so that it is
+/// a decision with a comment rather than a consequence of an inequality.
 pub fn row<'a>(menu: MenuId, index: usize, data: &MenuData<'a>) -> Option<MenuRow<'a>> {
-    match menu {
-        MenuId::Root | MenuId::Settings | MenuId::WifiInfo | MenuId::Display => {
-            fixed_items(menu, data).get(index).map(MenuRow::Item)
-        }
-        MenuId::Scale => fixed_items(menu, data).get(index).map(|item| MenuRow::ScaleAction {
-            item,
-            // Four different questions, and conflating any two would be wrong in both
-            // directions.
-            //
-            // Calibration asks whether *this* scale can calibrate and is live. Tare-the-action
-            // asks only whether a scale is answering, because every scale in this tree can
-            // tare -- gating it on the calibration answer would grey it on the GS3's default
-            // Bluetooth scale, which tares perfectly well.
-            //
-            // The brew-action settings ask neither. They record what the *next* shot should
-            // do, which an operator can decide with the scale switched off or before pairing
-            // one, so liveness is irrelevant to them: `Auto-tare` is always available, and
-            // `Auto-timer` consults only whether the fitted scale has a timer at all.
-            // `Auto-dose` has no question to ask -- see `MenuItemKind::AutoDose`.
-            available: match item.kind {
-                MenuItemKind::AutoTare | MenuItemKind::AutoDose => true,
-                MenuItemKind::AutoTimer => data.scale_timer,
-                kind if kind.is_calibration() => data.scale_calibration.is_available(),
-                _ => data.scale_present,
-            },
-        }),
-        MenuId::Bluetooth => data.bluetooth?.get(index).map(|association| {
-            let mut name = heapless::String::new();
-            variegated_machine_menu::push_drawable(&mut name, association.name.as_str());
-            MenuRow::BluetoothPeripheral {
-                id: association.id,
-                name,
-                enabled: association.enabled,
-            }
-        }),
-        MenuId::Routines => data
-            .routines?
-            .get(index)
-            .map(|r| MenuRow::Routine {
-                index: r.index,
-                name: r.name.as_str(),
-                runnable: r.runnable,
-            }),
-        MenuId::Schedules => data.schedules?.get(index).map(|schedule| MenuRow::Schedule {
-            index: schedule.index,
-            label: variegated_machine_menu::schedule_label(schedule),
-            enabled: schedule.enabled,
-        }),
-        MenuId::ScheduleItem(schedule_index) => {
-            let schedule = schedule_row(data, schedule_index)?;
-            SCHEDULE_ITEM_ITEMS
-                .get(index)
-                .map(|item| MenuRow::ScheduleField { item, schedule })
-        }
-        MenuId::RoutineParameters(routine_index) => {
-            let routine = data.routine?;
-            match parameter_row(index, routine.parameters().len(), PARAMETER_CHROME) {
-                ParameterRow::Parameter(position) => {
-                    let param = routine.parameters().get(position)?;
-                    Some(MenuRow::Parameter {
-                        routine: routine_index,
-                        position,
-                        param,
-                        value: data.values.get(position).unwrap_or(param.default),
-                    })
-                }
-                ParameterRow::Execute => Some(MenuRow::Run {
-                    index: routine_index,
-                    runnable: data.routine_runnable,
-                }),
-                // This panel draws no back row.
-                ParameterRow::Back => None,
-            }
-        }
-        MenuId::EditParameter { .. }
-        | MenuId::EditBrewTemperature
-        | MenuId::EditSteamTemperature
-        | MenuId::EditBrewTarget
-        | MenuId::EditPanelOriginX
-        | MenuId::EditPanelOriginY
-        | MenuId::EditScheduleTime(_) => None,
-    }
+    let set = crate::rows::rows(menu, data, &PANEL);
+    let index = match menu {
+        MenuId::RoutineParameters(_) => index.min(set.len().checked_sub(1)?),
+        _ => index,
+    };
+    crate::rows::resolve(*set.get(index)?, menu, data)
 }
 
 /// What a row is drawn as, on the left.
