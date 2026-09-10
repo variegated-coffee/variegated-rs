@@ -295,7 +295,12 @@ impl MenuItemKind {
     /// Info rows are drawn differently on the character LCD -- they take both of its rows,
     /// because an address does not fit in a four-column value field -- and they refuse
     /// activation rather than doing nothing quietly.
-    const fn is_info(self) -> bool {
+    /// Whether this row is a readout rather than a control.
+    ///
+    /// `pub(crate)` so the walk can tell a row that refuses because it is *text* from one
+    /// that refuses because it is unavailable. The two look the same to `activate` and are
+    /// entirely different to a user.
+    pub(crate) const fn is_info(self) -> bool {
         matches!(self, Self::WifiSsid | Self::WifiRssi | Self::WifiIp)
     }
 
@@ -444,8 +449,12 @@ const WIFI_INFO_ITEMS: &[MenuItem] = &[
     MenuItem { label: "IP", kind: MenuItemKind::WifiIp },
 ];
 
-/// Every fixed row in this file, for the width assertion below.
-const ALL_ITEM_TABLES: &[&[MenuItem]] = &[
+/// Every fixed row in this file, for the width assertion below and for the label suite.
+///
+/// `pub(crate)` rather than private so `tests::labels` can walk it. The `const _` below is
+/// still the first line of defence -- it fails at the edit, in every build -- but it cannot
+/// say *which* label was too wide, and it cannot check the character set at all.
+pub(crate) const ALL_ITEM_TABLES: &[&[MenuItem]] = &[
     ROOT_ITEMS,
     SETTINGS_ITEMS,
     SCALE_ITEMS,
@@ -1242,13 +1251,19 @@ impl MenuValue {
 /// What a row that cannot be acted on right now reads instead of its value.
 ///
 /// Three characters, so it fits the character LCD's four-column value field.
-const UNAVAILABLE: &str = "n/a";
+///
+/// `pub(crate)` for the test that asserts a refusal is always announced: that property is a
+/// statement about these two exact strings, so it has to compare against them rather than
+/// against a copy that could drift.
+pub(crate) const UNAVAILABLE: &str = "n/a";
 
 /// What a routine reads when the machine cannot sense something it needs.
 ///
 /// Distinct from [`UNAVAILABLE`] because the fix is different: `n/a` means turn the machine
 /// on, this means connect the scale. Four characters, which is the value field's width.
-const NO_SENSOR: &str = "sens";
+///
+/// `pub(crate)` for [`UNAVAILABLE`]'s reason.
+pub(crate) const NO_SENSOR: &str = "sens";
 
 /// A switch, as the value column says it. The same two words every toggle in this menu uses.
 fn on_off(enabled: bool) -> MenuValue {

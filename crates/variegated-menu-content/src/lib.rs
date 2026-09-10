@@ -34,6 +34,17 @@
 #![no_std]
 #![warn(missing_docs)]
 
+// The library needs neither, but `Routine` is built from a `String` and a `Vec`, so any test
+// that walks a routine screen needs an allocator. Only under `cfg(test)`, so the crate stays
+// allocator-free in both firmwares.
+#[cfg(test)]
+extern crate alloc;
+#[cfg(test)]
+extern crate std;
+
+#[cfg(test)]
+mod tests;
+
 pub mod profile;
 pub mod scale_calibration;
 pub mod tree;
