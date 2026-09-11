@@ -1967,6 +1967,14 @@ mod tests {
                                 binding: true,
                             },
                         ),
+                        // The three version 11 flows, all `Some(f32::MAX)` like everything
+                        // else here. This fixture's job is to be the largest a `Status` can
+                        // encode to, so the real firmware's `Some(0.0)` for the fused pair
+                        // would understate the frame by nothing today and by the wrong amount
+                        // the moment fusion produces a number.
+                        pump_flow_rate: Some(f32::MAX),
+                        fused_input_flow_rate: Some(f32::MAX),
+                        fused_universal_flow_rate: Some(f32::MAX),
                     },
                 )
                 .unwrap();

@@ -58,7 +58,28 @@ use crate::ws_types::{EncodedPayload, QueryOutcome};
 /// A drift audit against the frozen v1 file was run before this bump and found nothing else:
 /// of the 90 types the two schemas share, 88 were byte-identical, with no reordering, no
 /// renames, no width changes and nothing removed. So v2 carries these two and nothing more.
-pub const UPLINK_SCHEMA_VERSION: u32 = 2;
+/// # v3
+///
+/// Three appended fields on `GroupStatus`, reached from [`UplinkMessage`] through
+/// `Status.group_statuses`: `pump_flow_rate`, `fused_input_flow_rate` and
+/// `fused_universal_flow_rate`, all `Option<FlowRateType>`.
+///
+/// The first is what the pump is delivering, modelled from its tacho and the pressure it works
+/// against — a derived quantity rather than a reading. The other two are placeholders that are
+/// `Some(0.0)` on every machine today; sensor fusion is not implemented, and they are here so
+/// that implementing it later is not a second bump. The shot log's version 11 entry makes the
+/// same argument at more length.
+///
+/// Strict appends, so nothing v2 could encode decodes differently under v3. The break runs the
+/// other way, as it did for v2: a machine on this firmware emits three more fields inside every
+/// `GroupStatus`, and a v2 reader takes the first option tag as the start of the following
+/// group's key. `GroupStatus` sits inside a map, so that desync corrupts the rest of the
+/// message rather than the one field.
+///
+/// A drift audit against the frozen v2 file was run before this bump: the two schemas differ in
+/// these three fields on `GroupStatus` and in nothing else — no reordering, no renames, no
+/// width changes, nothing removed. So v3 carries these three and nothing more.
+pub const UPLINK_SCHEMA_VERSION: u32 = 3;
 
 /// Plaintext bytes per sealed frame within a record.
 ///

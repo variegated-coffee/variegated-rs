@@ -491,6 +491,40 @@ pub struct GroupStatus {
     /// **Appended.** postcard is positional and `Status` crosses both the inter-processor
     /// UART and the debug wire.
     pub brew_limit: Option<BrewLimitStatus>,
+    /// What the pump is delivering, modelled from its rpm and the pressure it works against.
+    ///
+    /// A derived quantity rather than a reading -- see
+    /// `variegated_controller_lib::command::status::pump_flow_rate` for the model and why it
+    /// is clamped at zero. `None` on a machine with no tacho, which is what makes it distinct
+    /// from a machine whose pump is simply stopped.
+    ///
+    /// Worth reading against [`Self::input_flow_rate`] rather than instead of it: the
+    /// flowmeter measures what actually moved, this says what the pump should have moved, and
+    /// the gap between them is the interesting part.
+    ///
+    /// **Appended.** postcard is positional and `Status` crosses both the inter-processor
+    /// UART and the debug wire.
+    pub pump_flow_rate: Option<FlowRateType>,
+    /// Input flow with the flowmeter and the pump model fused into one estimate.
+    ///
+    /// **`Some(0.0)` on every machine today.** Sensor fusion is not implemented; this field
+    /// exists now so that landing it later is not another format change. See the shot log's
+    /// version 11 entry for why the plumbing was paid for up front.
+    ///
+    /// **Appended.** postcard is positional and `Status` crosses both the inter-processor
+    /// UART and the debug wire.
+    pub fused_input_flow_rate: Option<FlowRateType>,
+    /// A single fused flow for the group, drawing on whichever inputs the machine has.
+    ///
+    /// "Universal" is a claim about which paths were fused, not a supertype of
+    /// [`Self::fused_input_flow_rate`]: this one is free to draw on the scale and the output
+    /// flowmeter as well as the input side.
+    ///
+    /// **`Some(0.0)` on every machine today**, for the same reason as the field above.
+    ///
+    /// **Appended.** postcard is positional and `Status` crosses both the inter-processor
+    /// UART and the debug wire.
+    pub fused_universal_flow_rate: Option<FlowRateType>,
 }
 
 /// What is capping a group's pump, and whether the cap is currently doing anything.

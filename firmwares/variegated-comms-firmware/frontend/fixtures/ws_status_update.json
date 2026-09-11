@@ -134,7 +134,10 @@
           "mode": "MaxGroupFlowRate",
           "value": 4.0,
           "binding": true
-        }
+        },
+        "pump_flow_rate": 1.3125,
+        "fused_input_flow_rate": 2.375,
+        "fused_universal_flow_rate": 1.875
       },
       "1": {
         "is_brewing": true,
@@ -221,7 +224,10 @@
           "mode": "MaxGroupFlowRate",
           "value": 4.0,
           "binding": true
-        }
+        },
+        "pump_flow_rate": 1.3125,
+        "fused_input_flow_rate": 2.375,
+        "fused_universal_flow_rate": 1.875
       }
     },
     "water_tap_statuses": {

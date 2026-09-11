@@ -186,6 +186,12 @@ impl ShotLogger {
                 // the same reason as `pump_rpm`: a limit applies whether or not a brew is in
                 // flight, and capping a preinfusion is one of its commonest uses.
                 brew_limit: group_status.brew_limit,
+                // Derived on the status side rather than here, so the live wire and the card
+                // never disagree about what the model said at a given instant.
+                pump_flow_rate: group_status.pump_flow_rate,
+                // `Some(0.0)` until sensor fusion lands; see the version 11 entry.
+                fused_input_flow_rate: group_status.fused_input_flow_rate,
+                fused_universal_flow_rate: group_status.fused_universal_flow_rate,
             });
         }
 
