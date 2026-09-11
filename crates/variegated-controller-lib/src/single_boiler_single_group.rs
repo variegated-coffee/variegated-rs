@@ -1493,6 +1493,7 @@ impl<
             // Create routine execution context
             let routine_execution_context = RoutineExecutionContext::new(
                 routine_index,
+                routine_crc,
                 routine.clone(),
                 self.state,
                 self.current_configuration(),

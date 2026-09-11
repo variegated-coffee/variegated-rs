@@ -20,17 +20,36 @@ pub struct RoutineExecutionStatus {
     pub step_elapsed_time: Option<Duration>,
     pub total_elapsed_time: Option<Duration>,
     pub resolved_parameters: FnvIndexMap<u8, f32, 8>, // resolved parameter values for display
+    /// CRC-32C of the routine body being executed, as [`crate::Routine::stored_crc32c`]
+    /// computed it when the routine started.
+    ///
+    /// `routine_index` names a slot, and a slot's contents change under it: an edit writes
+    /// to the same index, and a deleted Custom slot's number is handed to the next routine
+    /// added. The CRC is what says *which body* is running, so a remote reader holding the
+    /// routine's definition -- Plantlet, fetching steps and exit conditions to draw a live
+    /// view -- can tell whether its copy is the one the machine is executing.
+    ///
+    /// **A matching hint, never an identity.** Thirty-two bits and trivially forgeable; the
+    /// same value `RoutineExecutionMetadata::routine_crc` stamps onto the shot log, and
+    /// `0` where the repository could not produce one, exactly as there.
+    ///
+    /// **Appended**, inside `Status` rather than at its end: `routine_execution` is
+    /// followed by `comms_status` and the rest, so an older reader desynchronises on
+    /// everything after it. This rides the same `0x9B` and uplink v3 change as the pump
+    /// flows rather than a bump of its own.
+    pub routine_crc: u32,
 }
 
 #[cfg(feature = "defmt")]
 impl defmt::Format for RoutineExecutionStatus {
     fn format(&self, f: defmt::Formatter) {
-        defmt::write!(f, "RoutineExecutionStatus {{ routine_index: {}, current_step: {:?}, step_elapsed: {:?}, total_elapsed: {:?}, params_count: {} }}",
+        defmt::write!(f, "RoutineExecutionStatus {{ routine_index: {}, current_step: {:?}, step_elapsed: {:?}, total_elapsed: {:?}, params_count: {}, routine_crc: {=u32:#x} }}",
             self.routine_index,
             self.current_step,
             self.step_elapsed_time,
             self.total_elapsed_time,
-            self.resolved_parameters.len()
+            self.resolved_parameters.len(),
+            self.routine_crc
         );
     }
 }
@@ -653,6 +672,7 @@ mod tests {
             step_elapsed_time: Some(Duration::from_secs(4)),
             total_elapsed_time: Some(Duration::from_secs(9)),
             resolved_parameters: FnvIndexMap::new(),
+            routine_crc: 0,
         }
     }
 

@@ -279,7 +279,8 @@ use crate::Status;
 ///   configuration and never written to flash.
 /// - `0x9B` — the pump reports what it is delivering, and the fused estimates get their slot.
 ///   [`crate::GroupStatus`] gained `pump_flow_rate`, `fused_input_flow_rate` and
-///   `fused_universal_flow_rate`, all appended.
+///   `fused_universal_flow_rate`, all appended. [`crate::RoutineExecutionStatus`] gained
+///   `routine_crc` in the same change, before this version shipped.
 ///
 ///   Mandatory in both directions, and the same *struct* case as `0x90`, `0x91`, `0x93` and
 ///   `0x94`: there is no length prefix to resynchronise on, so an older peer reads the first

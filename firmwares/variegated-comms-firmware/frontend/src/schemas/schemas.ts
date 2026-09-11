@@ -584,7 +584,8 @@ export const RoutineExecutionStatusSchema = struct({
   current_step: option(u32()),
   step_elapsed_time: option(DurationSchema),
   total_elapsed_time: option(DurationSchema),
-  resolved_parameters: map(u8(), f32())
+  resolved_parameters: map(u8(), f32()),
+  routine_crc: u32()
 });
 
 export const RoutineParameterSchema = struct({

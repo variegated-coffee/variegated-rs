@@ -345,6 +345,7 @@ mod tests {
             step_elapsed_time: Some(core::time::Duration::from_secs(4)),
             total_elapsed_time: Some(core::time::Duration::from_secs(9)),
             resolved_parameters: parameters(),
+            routine_crc: 0,
         });
         status
     }

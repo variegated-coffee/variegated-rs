@@ -100,21 +100,26 @@ pub fn pump_flow_rate(pump_rpm: Option<f32>, pressure: Option<f32>) -> Option<f3
 
 /// Project a running routine into the status the interfaces read.
 ///
-/// Both elapsed times are truncated to whole seconds: they are shown on a display and read
-/// aloud over the wire, and sub-second precision on a step that lasts thirty of them is noise.
+/// Both elapsed times go out at full precision. Rounding is each renderer's business, and
+/// every renderer already asks for one decimal -- the GS3 panel's `Quantity::Time` and the
+/// comms frontend's `formatDuration` both do -- so truncating here made them print `12.0`
+/// whatever the step had actually run. It also made the times useless as a clock: a live
+/// chart places each 1 Hz status at `total_elapsed_time` and draws a step boundary at
+/// `total_elapsed_time - step_elapsed_time`, and whole seconds put both up to a second out.
 pub fn routine_execution_status<StateT, ConfigT>(
     context: Option<&RoutineExecutionContext<StateT, ConfigT>>,
 ) -> Option<RoutineExecutionStatus> {
     let context = context?;
 
-    let whole_seconds = |start: Instant| core::time::Duration::from_secs(start.elapsed().as_secs());
+    let elapsed = |start: Instant| core::time::Duration::from_micros(start.elapsed().as_micros());
 
     Some(RoutineExecutionStatus {
         routine_index: context.routine_index,
         current_step: context.current_step.map(|step| step as u32),
-        step_elapsed_time: context.step_start_time.map(whole_seconds),
-        total_elapsed_time: context.execution_start_time.map(whole_seconds),
+        step_elapsed_time: context.step_start_time.map(elapsed),
+        total_elapsed_time: context.execution_start_time.map(elapsed),
         resolved_parameters: context.parameters.clone(),
+        routine_crc: context.routine_crc,
     })
 }
 

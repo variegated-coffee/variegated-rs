@@ -267,9 +267,15 @@ fn status_maximal() -> Status {
         routine_execution: Some(RoutineExecutionStatus {
             routine_index: RoutineIndex::Custom(3),
             current_step: Some(2),
-            step_elapsed_time: Some(core::time::Duration::new(5, 0)),
-            total_elapsed_time: Some(core::time::Duration::new(42, 0)),
+            // Fractional, because the firmware sends these at full precision and a client
+            // that ignores `nanos` would draw every step boundary up to a second out. A
+            // whole-second fixture could not tell such a client from a correct one.
+            step_elapsed_time: Some(core::time::Duration::new(5, 250_000_000)),
+            total_elapsed_time: Some(core::time::Duration::new(42, 750_000_000)),
             resolved_parameters,
+            // Distinct from the shot-log fixture's `0x9B2E_47D1`, so a client that read one
+            // file's CRC out of the other's position would not pass by coincidence.
+            routine_crc: 0x5A17_C3E9,
         }),
         // The field that was missing from the hand-written schema, which is why any
         // Status carrying comms state mis-decoded everything after it.

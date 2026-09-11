@@ -2008,6 +2008,7 @@ mod tests {
             step_elapsed_time: Some(MAX_DURATION),
             total_elapsed_time: Some(MAX_DURATION),
             resolved_parameters,
+            routine_crc: u32::MAX,
         });
 
         let mut peripheral_connection_status = heapless::index_map::FnvIndexMap::new();

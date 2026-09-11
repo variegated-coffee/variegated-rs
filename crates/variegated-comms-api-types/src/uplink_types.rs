@@ -76,9 +76,20 @@ use crate::ws_types::{EncodedPayload, QueryOutcome};
 /// group's key. `GroupStatus` sits inside a map, so that desync corrupts the rest of the
 /// message rather than the one field.
 ///
+/// **And one on `RoutineExecutionStatus`**: `routine_crc`, the CRC-32C of the body being
+/// executed, so Plantlet can tell whether the definition it holds for `routine_index` is the
+/// one running and fetch it if not. Added to v3 before any machine ran it rather than as a v4,
+/// for the reason the shot log's version 11 entry gives: the cost is the migration, not the
+/// field count. It is not an append to `Status` -- `routine_execution` is followed by
+/// `comms_status` and the rest -- so a v2 reader desynchronises from there, which is the same
+/// break the three fields above already make.
+///
+/// The routine elapsed times also change meaning without changing shape: they went out
+/// truncated to whole seconds and now carry the sub-second part `Duration` always had room for.
+///
 /// A drift audit against the frozen v2 file was run before this bump: the two schemas differ in
-/// these three fields on `GroupStatus` and in nothing else — no reordering, no renames, no
-/// width changes, nothing removed. So v3 carries these three and nothing more.
+/// these four fields and in nothing else — no reordering, no renames, no width changes,
+/// nothing removed. So v3 carries these four and nothing more.
 pub const UPLINK_SCHEMA_VERSION: u32 = 3;
 
 /// Plaintext bytes per sealed frame within a record.

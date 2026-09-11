@@ -166,6 +166,9 @@ pub fn resolve_derived_parameter(
 #[cfg_attr(not(feature = "hardware"), allow(dead_code))]
 pub struct RoutineExecutionContext<StateT, ConfigurationT> {
     pub(crate) routine_index: RoutineIndex,
+    /// The CRC-32C of `routine` as the repository reported it at start, reported in every
+    /// status so a remote reader can tell which body of `routine_index` is running.
+    pub(crate) routine_crc: u32,
     pub(crate) routine: Routine,
     pub(crate) currently_executing: bool,
     pub(crate) finished_executing: bool,
@@ -179,7 +182,7 @@ pub struct RoutineExecutionContext<StateT, ConfigurationT> {
 }
 
 impl<StateT, ConfigurationT> RoutineExecutionContext<StateT, ConfigurationT> {
-    pub fn new(routine_index: RoutineIndex, routine: Routine, saved_state: StateT, saved_configuration: ConfigurationT, runtime_params: Option<RoutineParameters>) -> Self {
+    pub fn new(routine_index: RoutineIndex, routine_crc: u32, routine: Routine, saved_state: StateT, saved_configuration: ConfigurationT, runtime_params: Option<RoutineParameters>) -> Self {
         // Merge runtime_params with defaults from routine.parameters
         let mut parameters = RoutineParameters::new();
         for param in &routine.parameters {
@@ -193,6 +196,7 @@ impl<StateT, ConfigurationT> RoutineExecutionContext<StateT, ConfigurationT> {
         
         Self {
             routine_index,
+            routine_crc,
             routine,
             currently_executing: false,
             finished_executing: false,
@@ -1733,7 +1737,7 @@ mod transition_origin_tests {
             vec![],
             vec![],
         );
-        RoutineExecutionContext::new(RoutineIndex::Custom(0), routine, (), (), None)
+        RoutineExecutionContext::new(RoutineIndex::Custom(0), 0, routine, (), (), None)
     }
 
     /// A status whose group reports `pressure` as its measurement and, optionally, a

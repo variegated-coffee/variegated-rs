@@ -263,16 +263,17 @@
     "current_step": 2,
     "step_elapsed_time": {
       "secs": 5,
-      "nanos": 0
+      "nanos": 250000000
     },
     "total_elapsed_time": {
       "secs": 42,
-      "nanos": 0
+      "nanos": 750000000
     },
     "resolved_parameters": {
       "0": 93.0,
       "1": 36.0
-    }
+    },
+    "routine_crc": 1511506921
   },
   "comms_status": {
     "timestamp": 1700000000,
