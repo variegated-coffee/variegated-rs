@@ -45,11 +45,15 @@ extern crate std;
 #[cfg(test)]
 mod tests;
 
+pub mod machine;
 pub mod profile;
 pub mod rows;
 pub mod scale_calibration;
 pub mod tree;
 
+pub use machine::{
+    MenuEffect, MenuIntent, MenuMachine, MenuOutcome, PanelSetting, Refusal, MAX_EFFECTS,
+};
 pub use profile::{EditorAction, Machine, MenuProfile};
 pub use rows::{geometry_for, resolve, RowRef, RowSet, MAX_MENU_ROWS};
 pub use scale_calibration::ScaleCalibration;

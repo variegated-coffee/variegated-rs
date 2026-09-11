@@ -143,10 +143,35 @@ use variegated_buttons::{
 use crate::StatusSubscriber;
 use crate::display_state::DisplayMode;
 use crate::menu::{
-    self, EditorState, GsMenu, MenuActivation, MenuContext, MenuData, MenuFetch, MenuId,
-    MenuItemKind, MenuKind, MenuRow, MenuSender, MenuSnapshot, WifiRequest,
-    LIST_FUNCTION_ROUTINES,
+    self, EditorState, MenuContext, MenuData, MenuFetch, MenuId, MenuSender, MenuSnapshot,
+    WifiRequest, LIST_FUNCTION_ROUTINES,
 };
+use variegated_menu_content::machine::{
+    MenuEffect, MenuIntent, MenuMachine, PanelSetting,
+};
+use variegated_menu_content::MenuProfile;
+
+/// Which panel this is, for the shared tree.
+///
+/// A `const` rather than a feature: both espresso firmwares are in `default-members`, so a
+/// bare `cargo build` compiles them in one cargo invocation and resolver 2 would unify a
+/// per-machine feature across both binaries. See `variegated-menu-content`'s crate docs.
+const PANEL: MenuProfile = MenuProfile::GS3;
+
+/// This panel's reading of the shared input vocabulary.
+///
+/// One mapping, so the four buttons and a Bluetooth dial cannot mean different things by the
+/// time they reach the menu. `Menu` is not here: opening is [`ButtonEventHandler::open_menu`],
+/// which has a busy gate the menu itself knows nothing about.
+const fn intent_for(command: InputCommand) -> Option<MenuIntent> {
+    match command {
+        InputCommand::Decrement(_) => Some(MenuIntent::Previous),
+        InputCommand::Increment(_) => Some(MenuIntent::Next),
+        InputCommand::Activate => Some(MenuIntent::Activate),
+        InputCommand::Return => Some(MenuIntent::Back),
+        InputCommand::Menu | InputCommand::Custom(_) => None,
+    }
+}
 use variegated_controller_lib::routine::{Routine, RoutineRepository as RoutineRepositoryTrait};
 use variegated_controller_lib::schedule::ScheduleStore as ScheduleStoreTrait;
 use variegated_controller_types::Configuration;
@@ -386,10 +411,15 @@ pub struct ButtonEventHandler {
     machine_mode: MachineMode,
     /// The projection of `Status` the menu reads, refreshed by `update_status`.
     menu_context: MenuContext,
-    /// Where the menu is. Owned here rather than by the display because this task owns
-    /// input, and a selection that lived on the far side of a channel would move a frame
-    /// after the button that moved it.
-    menu: GsMenu,
+    /// Where the menu is, and what it is half-editing. Owned here rather than by the display
+    /// because this task owns input, and a selection that lived on the far side of a channel
+    /// would move a frame after the button that moved it.
+    ///
+    /// The *deciding* is not here: `MenuMachine::handle` is a pure function in
+    /// `variegated-menu-content`, which is where it can be walked by a test. This task feeds
+    /// it intents and carries out the effects it names -- which is what it was already doing
+    /// for commands, since `handle_event` returned them rather than sending them.
+    menu: MenuMachine,
     /// A provisioning command that has been sent and not yet confirmed by a `Status`.
     ///
     /// Owned here for the same reason the menu is: this task is the one that sent it.
@@ -414,10 +444,6 @@ pub struct ButtonEventHandler {
     /// fetched, or `pending_fetch` asks for it again on every iteration and takes the
     /// repository lock in the input loop, forever.
     routine: Option<(RoutineIndex, Option<Routine>)>,
-    /// What has been dialled into that routine's parameters.
-    values: ParameterValues,
-    /// What an editor frame is editing. See [`EditorState`].
-    editor: Option<EditorState>,
     /// The schedule list backing `MenuId::Schedules`, once fetched.
     ///
     /// **This task is the sole builder**, and publishes it to both displays in
@@ -528,12 +554,10 @@ impl ButtonEventHandler {
             free_brew_measurements: FreeBrewMeasurements::default(),
             machine_mode: MachineMode::Off,
             menu_context: MenuContext::default(),
-            menu: GsMenu::closed(),
+            menu: MenuMachine::closed(),
             wifi_request: None,
             routines: None,
             routine: None,
-            values: ParameterValues::default(),
-            editor: None,
             schedules: None,
             pending_schedule_change: None,
             schedules_dirty: false,
@@ -560,7 +584,7 @@ impl ButtonEventHandler {
     /// menu costs one comparison and no lock.
     pub fn pending_fetch(&self) -> Option<MenuFetch> {
         menu::pending_fetch(
-            self.menu.top().map(|frame| frame.id),
+            self.menu.top(),
             self.routines.is_some(),
             self.routine.as_ref().map(|(index, _)| *index),
         )
@@ -580,7 +604,8 @@ impl ButtonEventHandler {
     /// `None` for a routine that has gone -- deleted over HTTP while its screen was open.
     /// The screen then has no rows at all, which is the honest rendering of it.
     pub fn provide_routine(&mut self, index: RoutineIndex, routine: Option<Routine>) {
-        self.values = routine.as_ref().map(ParameterValues::from_defaults).unwrap_or_default();
+        self.menu
+            .seed_values(routine.as_ref().map(ParameterValues::from_defaults).unwrap_or_default());
         if let Some(routine) = routine.as_ref() {
             self.apply_pending_dose(routine);
         }
@@ -598,50 +623,16 @@ impl ButtonEventHandler {
             if parameter.linked_attribute.as_ref()
                 == Some(&variegated_controller_types::ShotAnnotationKey::DoseWeight)
             {
-                self.values.set(position, dose);
-                // The editor, if one is open on this very parameter, is reset too. Last
-                // change wins, and a capture is the later change -- leaving the editor
-                // showing the old number would mean confirming it silently undid the capture.
-                if let Some(MenuId::EditParameter { position: editing, .. }) =
-                    self.menu.top().map(|frame| frame.id)
-                {
-                    if editing as usize == position {
-                        if let Some(EditorState::Number(editor)) = self.editor.as_mut() {
-                            *editor = parameter_adjustable(parameter, dose);
-                        }
-                    }
-                }
+                // An editor open on this very parameter is reset too, and the menu decides
+                // whether one is: last change wins, and a capture is the later change, so
+                // leaving the editor showing the old number would mean confirming it silently
+                // undid the capture.
+                self.menu.set_parameter(
+                    position,
+                    dose,
+                    EditorState::Number(parameter_adjustable(parameter, dose)),
+                );
             }
-        }
-    }
-
-    /// The menu's view of what has been fetched.
-    fn menu_data(&self) -> MenuData<'_> {
-        let routine = self.routine.as_ref().and_then(|(_, r)| r.as_ref());
-        MenuData {
-            routines: self.routines.as_ref(),
-            routine,
-            values: self.values,
-            // Live, not latched with the routine: a scale can drop while the parameter
-            // screen is open, and the Run row has to grey when it does.
-            routine_runnable: routine.is_none_or(|r| {
-                crate::menu::routine_runnable(r, self.machine_definition, &self.peripheral_status)
-            }),
-            // Live for the same reason: a scale switched off while the Scale submenu is
-            // open has to grey its calibration rows.
-            scale_calibration: crate::menu::scale_calibration(
-                self.machine_definition,
-                &self.peripheral_status,
-            ),
-            scale_present: crate::menu::scale_present(
-                self.machine_definition,
-                &self.peripheral_status,
-            ),
-            // Not live -- see the note at the display task's matching call.
-            scale_timer: crate::menu::scale_timer(self.machine_definition),
-            bluetooth: self.bluetooth.as_ref(),
-            schedules: self.schedules.as_ref(),
-            brew_target_unit: crate::menu::brew_target_unit(&self.menu_config),
         }
     }
 
@@ -655,8 +646,6 @@ impl ButtonEventHandler {
     fn release_menu_data(&mut self) {
         self.routines = None;
         self.routine = None;
-        self.values = ParameterValues::default();
-        self.editor = None;
         self.schedules = None;
         self.schedules_dirty = true;
     }
@@ -665,7 +654,7 @@ impl ButtonEventHandler {
     fn needs_schedules(&self) -> bool {
         self.schedules.is_none()
             && matches!(
-                self.menu.top().map(|frame| frame.id),
+                self.menu.top(),
                 Some(MenuId::Schedules)
                     | Some(MenuId::ScheduleItem(_))
                     | Some(MenuId::EditScheduleTime(_))
@@ -859,8 +848,9 @@ impl ButtonEventHandler {
 
     /// Close the menu and drop everything that was fetched for it.
     fn close_menu(&mut self) {
-        self.menu.close();
-        self.release_menu_data();
+        for effect in self.menu.handle_close().effects.iter() {
+            self.apply_effect(*effect);
+        }
     }
 
     /// Brewing, dispensing or running a routine. Not a mode check: the menu is reachable while
@@ -926,10 +916,10 @@ impl ButtonEventHandler {
     /// Where the menu is and what it is waiting for, for publication.
     pub fn menu_snapshot(&self) -> MenuSnapshot {
         MenuSnapshot {
-            stack: self.menu,
+            stack: self.menu.stack(),
             wifi_pending: self.wifi_request.is_some(),
-            editor: self.editor,
-            values: self.values,
+            editor: self.menu.editor(),
+            values: self.menu.values(),
             notice: self.notice,
         }
     }
@@ -956,7 +946,7 @@ impl ButtonEventHandler {
             defmt::info!("Menu: refused, the machine is busy");
         } else {
             defmt::info!("Menu: opened");
-            self.menu = GsMenu::open(MenuId::Root);
+            let _ = self.menu.handle_open(MenuId::Root);
         }
     }
 
@@ -1156,297 +1146,92 @@ impl ButtonEventHandler {
     /// one of the commands a menu reads -- [`Self::open_menu`] leaves an open one alone -- and
     /// the panel's buttons 5 and 6 map to nothing here.
     fn handle_menu_command(&mut self, command: InputCommand) -> Vec<MachineCommand> {
-        let Some(frame) = self.menu.top() else { return vec![] };
-
-        // An editor frame has no rows, and `-` and `+` move the value instead of the
-        // selection. They still mean "previous / next", whether what they step through is a
-        // list, a number or a pair of clock fields.
-        match frame.id.kind() {
-            MenuKind::NumberEditor => return self.handle_editor_command(command),
-            MenuKind::TimeEditor => return self.handle_time_editor_command(command),
-            MenuKind::List => {}
-        }
-
-        // `geometry` borrows the fetched data; take the value out before touching `self` again.
-        let geo = menu::geometry(frame.id, &self.menu_data());
-
-        match command {
-            InputCommand::Decrement(_) => {
-                if let Some(frame) = self.menu.top_mut() {
-                    frame.nav.up(geo);
-                }
-                vec![]
-            }
-            InputCommand::Increment(_) => {
-                if let Some(frame) = self.menu.top_mut() {
-                    frame.nav.down(geo);
-                }
-                vec![]
-            }
-            InputCommand::Activate => self.activate_selected(),
-            InputCommand::Return => {
-                self.pop_menu();
-                vec![]
-            }
-            _ => vec![],
-        }
+        let Some(intent) = intent_for(command) else { return vec![] };
+        self.drive_menu(intent)
     }
 
-    /// An editor frame: `-` decreases, `+` increases, Select confirms, Return cancels.
+    /// Hand one intent to the menu and carry out what it asks for.
     ///
-    /// `-` and `+` are doing exactly what they do in a list -- the panel marks buttons 1 and 2
-    /// with them, and *less* applied to a number is a smaller number the same way *previous*
-    /// applied to a list is the row above. Nothing is inverted between the two screens; see
-    /// the module docs.
-    ///
-    /// Select and Return do change, from Select/Back to Confirm/Cancel, because leaving an
-    /// editor without committing is a real choice here rather than the only one.
-    fn handle_editor_command(&mut self, command: InputCommand) -> Vec<MachineCommand> {
-        let Some(frame) = self.menu.top() else { return vec![] };
-        let id = frame.id;
-
-        match command {
-            InputCommand::Decrement(_) => {
-                if let Some(EditorState::Number(editor)) = self.editor.as_mut() {
-                    editor.decrease();
-                }
-                vec![]
-            }
-            InputCommand::Increment(_) => {
-                if let Some(EditorState::Number(editor)) = self.editor.as_mut() {
-                    editor.increase();
-                }
-                vec![]
-            }
-            InputCommand::Activate => {
-                let Some(value) = self.editor.and_then(EditorState::number).map(|e| e.value())
-                else {
-                    return vec![];
-                };
-                // A parameter's value never leaves this task until the routine runs; only the
-                // brew setpoint produces a command, and the controller persists that itself.
-                let machine_command = menu::confirm_editor(id, value, &self.menu_config);
-                if let MenuId::EditParameter { position, .. } = id {
-                    self.values.set(position as usize, value);
-                }
-                // The panel's trim is this task's too, and unlike a parameter it is written to
-                // flash. Not from here, which is not async: the flag is what the task loop
-                // acts on, exactly as `schedules_dirty` is. Applied locally in the same breath
-                // so the row and the panel do not disagree in the frame after the press.
-                match id {
-                    MenuId::EditPanelOriginX => {
-                        self.panel_origin.x = value as u8;
-                        self.panel_origin_dirty = true;
-                    }
-                    MenuId::EditPanelOriginY => {
-                        self.panel_origin.y = value as u8;
-                        self.panel_origin_dirty = true;
-                    }
-                    _ => {}
-                }
-                defmt::info!("Menu: confirmed editor at {}", value);
-                self.pop_menu();
-                machine_command.into_iter().collect()
-            }
-            InputCommand::Return => {
-                self.pop_menu();
-                vec![]
-            }
-            _ => vec![],
-        }
-    }
-
-    /// The time editor: `-` less, `+` more, Select switches field, **Return commits**.
-    ///
-    /// `-` and `+` mean what they mean everywhere else -- applied to whichever half of
-    /// `HH:MM` is selected.
-    ///
-    /// **There is no cancel, and that is the deliberate difference from every other editor
-    /// here.** A time has two fields and this vocabulary has four commands to spend on them,
-    /// so Select is spent on switching between them -- which leaves Return as the only one
-    /// that can leave the screen. A Return that discarded the edit would make the screen a
-    /// dead end with no way to keep a change, so it commits. The hint row reads `4 Done`
-    /// rather than `4 Back` for exactly that reason: this is the one screen in the menu where
-    /// Return does not mean "back".
-    ///
-    /// The command itself is not built here. `UpdateScheduleItem` replaces the stored item
-    /// wholesale, so it needs the schedule's `on_days`, `on_date`, `once` and `commands` --
-    /// which only the store has, and reading it means awaiting a lock this synchronous path
-    /// must not take. The change is recorded and the task loop resolves it.
-    fn handle_time_editor_command(&mut self, command: InputCommand) -> Vec<MachineCommand> {
-        let Some(frame) = self.menu.top() else { return vec![] };
-        let MenuId::EditScheduleTime(index) = frame.id else { return vec![] };
-
-        match command {
-            InputCommand::Decrement(_) => {
-                if let Some(EditorState::Time(time)) = self.editor.as_mut() {
-                    time.decrease();
-                }
-                vec![]
-            }
-            InputCommand::Increment(_) => {
-                if let Some(EditorState::Time(time)) = self.editor.as_mut() {
-                    time.increase();
-                }
-                vec![]
-            }
-            InputCommand::Activate => {
-                if let Some(EditorState::Time(time)) = self.editor.as_mut() {
-                    time.next_field();
-                }
-                vec![]
-            }
-            InputCommand::Return => {
-                if let Some(time) = self.editor.and_then(EditorState::time) {
-                    defmt::info!(
-                        "Menu: committing schedule {} at {}:{}",
-                        index,
-                        time.hour(),
-                        time.minute()
-                    );
-                    self.pending_schedule_change = Some((
-                        index,
-                        ScheduleChange::Time { hour: time.hour(), minute: time.minute() },
-                    ));
-                }
-                self.pop_menu();
-                vec![]
-            }
-            _ => vec![],
-        }
-    }
-
-    /// Leave the current menu, clearing anything that belonged only to it.
-    ///
-    /// Leaving a routine's parameter screen drops the routine *and the values dialled into
-    /// it*, so re-entering it starts from the routine's own defaults again. Keeping them
-    /// would mean a screen that looks identical on two visits but runs different numbers, and
-    /// nothing on it says which visit you are on. It also matches what selecting a routine
-    /// does on the Silvia, where the edit state is built fresh every time.
-    fn pop_menu(&mut self) {
-        self.menu.pop();
-        self.editor = None;
-
-        if !self.menu.is_open() {
-            self.release_menu_data();
-        } else if !matches!(
-            self.menu.top().map(|frame| frame.id),
-            Some(MenuId::RoutineParameters(_)) | Some(MenuId::EditParameter { .. })
-        ) {
-            self.routine = None;
-            self.values = ParameterValues::default();
-        }
-    }
-
-    fn activate_selected(&mut self) -> Vec<MachineCommand> {
-        let Some(frame) = self.menu.top() else { return vec![] };
-        let (id, selected) = (frame.id, frame.nav.selected());
-
-        // Resolve the row and decide what to do with it in one borrow, so that nothing below
-        // can act on a row the data no longer has. `menu::row` returns `None` rather than
-        // indexing: the selection cannot be out of range here, but a renderer and a handler
-        // reading the same list at different moments is exactly where that stops being true.
-        let (activation, is_wifi) = {
-            let data = self.menu_data();
-            let Some(row) = menu::row(id, selected, &data) else { return vec![] };
-            let is_wifi = matches!(
-                &row,
-                MenuRow::Item(item) if item.kind == MenuItemKind::WifiProvisioning
-            );
-            (menu::activate(&row, &self.menu_context), is_wifi)
+    /// The borrow dance is the interesting part. `menu_data` reads half this struct and
+    /// `MenuMachine::handle` wants the other half mutably, so the fields are split by hand --
+    /// which is also a statement about the seam: everything `data` touches is *fetched*, and
+    /// everything the machine touches is *where the user is*.
+    fn drive_menu(&mut self, intent: MenuIntent) -> Vec<MachineCommand> {
+        let outcome = {
+            let Self { menu, routines, routine, .. } = self;
+            let routine_ref = routine.as_ref().and_then(|(_, r)| r.as_ref());
+            let data = MenuData {
+                routines: routines.as_ref(),
+                routine: routine_ref,
+                values: menu.values(),
+                // Live, not latched with the routine: a scale can drop while the parameter
+                // screen is open, and the Run row has to grey when it does.
+                routine_runnable: routine_ref.is_none_or(|r| {
+                    crate::menu::routine_runnable(
+                        r,
+                        self.machine_definition,
+                        &self.peripheral_status,
+                    )
+                }),
+                // Live for the same reason: a scale switched off while the Scale submenu is
+                // open has to grey its calibration rows.
+                scale_calibration: crate::menu::scale_calibration(
+                    self.machine_definition,
+                    &self.peripheral_status,
+                ),
+                scale_present: crate::menu::scale_present(
+                    self.machine_definition,
+                    &self.peripheral_status,
+                ),
+                // Not live -- see the note at the display task's matching call.
+                scale_timer: crate::menu::scale_timer(self.machine_definition),
+                bluetooth: self.bluetooth.as_ref(),
+                schedules: self.schedules.as_ref(),
+                brew_target_unit: crate::menu::brew_target_unit(&self.menu_config),
+            };
+            menu.handle(intent, &data, &self.menu_context, &PANEL)
         };
 
-        match activation {
-            MenuActivation::Command(command) => {
-                if is_wifi {
-                    // The window takes about a second to open or close. Until it does, the
-                    // value column reads "..." rather than the state we just asked to leave.
-                    self.wifi_request =
-                        Some(WifiRequest::new(self.menu_context.improv, Instant::now()));
-                    self.menu_context.wifi_pending = true;
-                }
-                vec![command]
-            }
-            MenuActivation::CommandAndClose(command) => {
-                // Close first, send second -- the order `RunRoutine` below uses, and for the
-                // same reason: the busy gate in `update_status` would also close the menu
-                // once the new mode showed up in a `Status`, but that is up to a status
-                // period later.
-                self.close_menu();
-                vec![command]
-            }
-            MenuActivation::Enter(submenu) => {
-                if !self.menu.push(submenu) {
-                    // Only reachable if `MENU_MAX_DEPTH` stops matching the deepest path.
-                    defmt::warn!("Menu: stack full, cannot enter {}", submenu);
-                }
-                vec![]
-            }
-            MenuActivation::Edit { menu: editor_menu, value } => {
-                if self.menu.push(editor_menu) {
-                    self.editor = Some(EditorState::Number(value));
-                } else {
-                    defmt::warn!("Menu: stack full, cannot edit");
-                }
-                vec![]
-            }
-            MenuActivation::EditTime { menu: editor_menu, value } => {
-                if self.menu.push(editor_menu) {
-                    self.editor = Some(EditorState::Time(value));
-                } else {
-                    defmt::warn!("Menu: stack full, cannot edit time");
-                }
-                vec![]
-            }
-            // Flipped here and now, unlike a schedule change: the whole value is three bytes
-            // this task already owns, so there is no store to read before applying it. The
-            // dirty flag is what defers the *write*, for the reason `panel_origin_dirty`
-            // exists -- this is a synchronous function and the store is behind an async mutex.
-            //
-            // `menu_context` is updated too, not just the field. The context is rebuilt from
-            // `Status`, which arrives at 10 Hz and knows nothing about this setting, so
-            // without this the row the user just pressed would keep reading its old value for
-            // up to a status period -- which is exactly the dead-button reading this menu's
-            // "announce the refusal before the press" rule exists to avoid.
-            MenuActivation::ToggleDataPoint(switch) => {
+        for effect in outcome.effects.iter() {
+            self.apply_effect(*effect);
+        }
+        outcome.command.into_iter().collect()
+    }
+
+    /// Do the thing the menu named but cannot do itself.
+    ///
+    /// Every arm here was already deferred through a dirty flag or a pending field polled by
+    /// the task loop; naming them is what let the deciding move into a crate that can be
+    /// tested. The two log lines are kept deliberately -- they record a *decision*, and a menu
+    /// that refuses silently is a class of field diagnostic that goes quiet.
+    fn apply_effect(&mut self, effect: MenuEffect) {
+        match effect {
+            MenuEffect::Closed => self.release_menu_data(),
+            MenuEffect::DroppedRoutine => self.routine = None,
+            MenuEffect::Persist(PanelSetting::DataPoint(switch)) => {
                 switch.toggle(&mut self.panel_data_points);
                 self.panel_data_points_dirty = true;
+                // The context is rebuilt from `Status`, which arrives at 10 Hz and knows
+                // nothing about this setting, so without this the row the user just pressed
+                // would keep reading its old value for up to a status period -- exactly the
+                // dead-button reading the "announce the refusal before the press" rule exists
+                // to avoid.
                 self.menu_context.data_points = self.panel_data_points;
-                vec![]
             }
-            // Resolved in the task loop, which can await the store. Nothing is sent from here:
-            // building the command needs the stored `ScheduleItem`, and taking the store's
-            // lock in the event path is what this defers.
-            MenuActivation::UpdateSchedule { index, change } => {
+            MenuEffect::Persist(setting) => {
+                setting.apply(&mut self.panel_origin);
+                self.panel_origin_dirty = true;
+                self.menu_context.panel_origin = self.panel_origin;
+            }
+            MenuEffect::UpdateSchedule { index, change } => {
                 self.pending_schedule_change = Some((index, change));
-                vec![]
             }
-            MenuActivation::RunRoutine(index) => {
-                // Build the parameters *before* closing, because closing drops the routine the
-                // positions are resolved against.
-                let parameters = self
-                    .routine
-                    .as_ref()
-                    .filter(|(cached, _)| *cached == index)
-                    .and_then(|(_, routine)| routine.as_ref())
-                    .and_then(|routine| self.values.to_runtime(routine));
-
-                // Close first, send second. The busy gate in `update_status` would also close
-                // it once the routine showed up in a `Status`, but that is up to a status
-                // period after the user asked for the menu to go, and this menu is a
-                // full-screen takeover sitting over a machine about to pump hot water.
-                defmt::info!("Menu: running routine, closing");
-                self.close_menu();
-                vec![MachineCommand::RunRoutine(index, parameters)]
+            MenuEffect::WifiWindowRequested => {
+                self.wifi_request =
+                    Some(WifiRequest::new(self.menu_context.improv, Instant::now()));
+                self.menu_context.wifi_pending = true;
             }
-            MenuActivation::Pop => {
-                self.pop_menu();
-                vec![]
-            }
-            MenuActivation::Refuse => {
-                defmt::info!("Menu: row refused");
-                vec![]
-            }
+            MenuEffect::Refused(refusal) => defmt::info!("Menu: refused, {}", refusal),
         }
     }
 
@@ -1459,28 +1244,21 @@ impl ButtonEventHandler {
     /// buttons take, so a dose captured with button 6 beforehand still lands on the shot --
     /// which is the case that makes running without the screen useful rather than lossy.
     ///
-    /// `None` from `activate_hold` is impossible to distinguish from a refusal here, and
-    /// both correctly do nothing: the row is not a routine, or it is one that cannot run.
+    /// A refusal is impossible to distinguish from "not a routine row" here, and both
+    /// correctly do nothing: the row is not a routine, or it is one that cannot run.
+    ///
+    /// The timing stays here and the meaning does not. `arm_hold` and `check_long_hold` work
+    /// in `embassy_time::Instant`, and a host test binary that linked embassy-time without a
+    /// driver would fail on `_embassy_time_now` -- which is the whole reason
+    /// `variegated-buttons` takes milliseconds as a plain `u64`. So this measures the hold and
+    /// then asks the menu what a held press means, and the two gates behind that answer are
+    /// host-tested.
     fn run_selected_routine(&mut self) -> Option<MachineCommand> {
-        let frame = self.menu.top()?;
-        let index = {
-            let data = self.menu_data();
-            let row = menu::row(frame.id, frame.nav.selected(), &data)?;
-            match menu::activate_hold(&row, &self.menu_context) {
-                MenuActivation::RunRoutine(index) => index,
-                _ => {
-                    defmt::info!("Menu: hold to run refused");
-                    return None;
-                }
-            }
-        };
-
-        // Close first, send second, for the reason `activate_selected`'s `RunRoutine` arm
-        // gives: this menu is a full-screen takeover sitting over a machine about to pump
-        // hot water.
-        defmt::info!("Menu: held to run a routine, closing");
-        self.close_menu();
-        Some(MachineCommand::RunRoutine(index, None))
+        let commands = self.drive_menu(MenuIntent::ActivateHold);
+        if !commands.is_empty() {
+            defmt::info!("Menu: held to run a routine, closing");
+        }
+        commands.into_iter().next()
     }
 
     /// Handle a button press event
