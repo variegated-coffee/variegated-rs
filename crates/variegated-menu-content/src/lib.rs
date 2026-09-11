@@ -50,6 +50,7 @@ pub mod profile;
 pub mod rows;
 pub mod scale_calibration;
 pub mod tree;
+pub mod view;
 
 pub use machine::{
     MenuEffect, MenuIntent, MenuMachine, MenuOutcome, PanelSetting, Refusal, MAX_EFFECTS,
@@ -57,6 +58,7 @@ pub use machine::{
 pub use profile::{EditorAction, Machine, MenuProfile};
 pub use rows::{geometry_for, resolve, RowRef, RowSet, MAX_MENU_ROWS};
 pub use scale_calibration::ScaleCalibration;
+pub use view::{EditorView, MenuRowView, MenuScreen, MAX_VISIBLE_ROWS};
 pub use tree::{
     EditorState, Menu, MenuActivation, MenuConfig, MenuContext, MenuData, MenuFetch, MenuId,
     MenuItem, MenuItemKind, MenuKind, MenuRow, MenuValue, WifiInfo, MENU_MAX_DEPTH,

@@ -21,4 +21,5 @@ mod fixtures;
 mod labels;
 mod machine;
 mod rows;
+mod view;
 mod walk;

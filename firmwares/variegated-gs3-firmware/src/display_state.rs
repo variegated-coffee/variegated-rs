@@ -214,7 +214,7 @@ impl DisplayState {
             routine,
             // The edited values come over the watch rather than from the repository: they are
             // the one part of a parameter screen that no renderer could derive.
-            values: self.menu.values,
+            values: self.menu.state.values(),
             // Recomputed per frame from the live status rather than cached with the routine,
             // so a scale that drops while the parameter screen is open greys the Run row.
             // Cheap: a handful of map lookups over at most sixteen peripherals.
@@ -247,7 +247,7 @@ impl DisplayState {
     /// What this task still has to fetch for the open menu. See `menu::pending_fetch`.
     pub fn menu_pending_fetch(&self) -> Option<crate::menu::MenuFetch> {
         crate::menu::pending_fetch(
-            self.menu.stack.top().map(|frame| frame.id),
+            self.menu.state.top(),
             self.menu_routines.is_some(),
             self.menu_routine.as_ref().map(|(index, _)| *index),
         )

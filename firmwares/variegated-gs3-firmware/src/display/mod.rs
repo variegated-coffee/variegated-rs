@@ -108,7 +108,7 @@ async fn fetch_menu_data(
     // populated, where it used to be behind the `pending_fetch` return. That window is the
     // few seconds before the controller is built, an uncontended lock, and the alternative
     // is the bug above; but it is a real change in lock traffic and worth knowing about.
-    if state.menu.stack.is_open() && state.machine_definition.is_none() {
+    if state.menu.state.is_open() && state.machine_definition.is_none() {
         state.machine_definition = *crate::MACHINE_DEFINITION_REF.lock().await;
     }
 
@@ -253,7 +253,7 @@ pub async fn lcd_display_task(
         if let Some(nav) = menu_receiver.try_changed() {
             display_state.shared_state.menu = nav;
             // A `Routine` clone is not small, and a closed menu will not draw it again.
-            if !nav.stack.is_open() {
+            if !nav.state.is_open() {
                 display_state.shared_state.release_menu_data();
             }
         }
@@ -437,7 +437,7 @@ pub async fn graphical_display_task(
         if let Some(nav) = menu_receiver.try_changed() {
             display_state.shared_state.menu = nav;
             // A `Routine` clone is not small, and a closed menu will not draw it again.
-            if !nav.stack.is_open() {
+            if !nav.state.is_open() {
                 display_state.shared_state.release_menu_data();
             }
             next_redraw = Instant::now();

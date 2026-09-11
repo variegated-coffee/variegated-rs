@@ -14,6 +14,7 @@ use variegated_controller_lib::routine::RoutineRepository;
 
 use crate::display_state::{DisplayState, DisplayMode};
 use crate::menu::{self, MenuContext, MenuValue};
+use variegated_menu_content::view::EditorView;
 use variegated_machine_menu::UnitStyle;
 use crate::RoutineRepositoryMutex;
 
@@ -167,7 +168,7 @@ impl LcdDisplayState {
         // reasons in `graphical_renderer::render`. Ahead of the provisioning rows specifically
         // because the menu's own value column says whether the window is open, and replacing a menu
         // the user is navigating with "Ready to pair" strands them.
-        if self.shared_state.menu.stack.is_open() {
+        if self.shared_state.menu.state.is_open() {
             return self.menu_rows();
         }
 
@@ -430,9 +431,6 @@ impl LcdDisplayState {
     fn menu_rows(&self) -> LcdFrame {
         const BLANK: &str = "                ";
 
-        let Some(frame) = self.shared_state.menu.stack.top() else {
-            return (BLANK.to_string(), BLANK.to_string()).into();
-        };
         let data = self.shared_state.menu_data();
         let ctx = MenuContext::from_status(
             &self.shared_state.status,
@@ -457,65 +455,49 @@ impl LcdDisplayState {
             self.shared_state.panel_data_points(),
         );
 
+        let Some(screen) = self.shared_state.menu.state.screen(&data, &crate::buttons::PANEL)
+        else {
+            return (BLANK.to_string(), BLANK.to_string()).into();
+        };
+
         // An editor frame has no rows: its title names the quantity and the value is the
         // whole of the screen.
-        match frame.id.kind() {
-            menu::MenuKind::NumberEditor => {
-                let value = self
-                    .shared_state
-                    .menu
-                    .editor
-                    .and_then(menu::EditorState::number)
-                    .map(|editor| {
-                        MenuValue::Number {
-                            value: editor.value(),
-                            unit: menu::editor_unit(frame.id, &data),
-                        }
-                        .text(UnitStyle::Ascii)
-                    })
-                    .unwrap_or_default();
-                return variegated_machine_menu::editor_rows(
-                    menu::title(frame.id, &data),
-                    &value,
-                )
-                .into();
+        match screen.editor {
+            Some(EditorView::Number { value, unit }) => {
+                let text = MenuValue::Number { value, unit }.text(UnitStyle::Ascii);
+                return variegated_machine_menu::editor_rows(screen.title, &text).into();
             }
             // The time editor marks its selected field with the HD44780's blinking block,
             // which is the only thing this panel has that can highlight *inside* a value:
             // there is no inverse video and no second colour. The column comes from
             // `time_editor_rows`, which derives it from the same `field_span` the TFT colours
             // by, so the two panels cannot mark different halves of the clock.
-            menu::MenuKind::TimeEditor => {
-                let Some(time) = self.shared_state.menu.editor.and_then(menu::EditorState::time)
-                else {
-                    // Pushed without a value, which the button task does not do.
-                    return (BLANK.to_string(), BLANK.to_string()).into();
-                };
-                let (row1, row2, column) = variegated_machine_menu::time_editor_rows(
-                    menu::title(frame.id, &data),
-                    &time,
-                );
+            Some(EditorView::Time(time)) => {
+                let (row1, row2, column) =
+                    variegated_machine_menu::time_editor_rows(screen.title, &time);
                 return LcdFrame { row1, row2, cursor: Some((1, column)) };
             }
-            menu::MenuKind::List => {}
+            // An editor frame whose value never arrived, which the button task does not
+            // produce. Blank is the honest rendering of a screen with nothing on it.
+            None if screen.kind != menu::MenuKind::List => {
+                return (BLANK.to_string(), BLANK.to_string()).into();
+            }
+            None => {}
         }
 
-        let Some(row) = menu::row(frame.id, frame.nav.selected(), &data) else {
-            // A menu with no rows at all -- a machine with nothing paired opening Bluetooth,
-            // which is the *default* state of every machine. Two blank rows here read as a
-            // crashed display: no title, no hint, and only button 4 out of it.
-            //
-            // The title plus `menu::empty_label` says which screen this is and why it is
-            // empty. `list_rows` already handles a total of zero by drawing no position, and
-            // is tested for it -- that branch was unreachable while this returned early.
-            return variegated_machine_menu::list_rows(
-                menu::title(frame.id, &data),
-                0,
-                0,
-                menu::empty_label(frame.id),
-                "",
-            )
-            .into();
+        // A menu with no rows at all -- a machine with nothing paired opening Bluetooth, which
+        // is the *default* state of every machine. Two blank rows here read as a crashed
+        // display: no title, no hint, and only button 4 out of it.
+        //
+        // The title plus the empty label says which screen this is and why it is empty.
+        // `list_rows` already handles a total of zero by drawing no position, and is tested
+        // for it -- that branch was unreachable while this returned early.
+        if let Some(empty) = screen.empty {
+            return variegated_machine_menu::list_rows(screen.title, 0, 0, empty, "").into();
+        }
+
+        let Some(row) = screen.selected_row() else {
+            return (BLANK.to_string(), BLANK.to_string()).into();
         };
 
         // An info row's value is a network name or an address -- fifteen characters or more,
@@ -523,20 +505,21 @@ impl LcdDisplayState {
         // title would be, the value across the whole of the second. Nothing is lost, because
         // the parent menu's own row already said which screen this is.
         let ssid = MenuContext::wifi_ssid(&self.shared_state.status);
-        if let Some(value) = menu::info_value(&row, &ctx, ssid) {
-            return variegated_machine_menu::info_rows(menu::label(&row, &ctx), &value).into();
+        if let Some(value) = row.info(&ctx, ssid) {
+            return variegated_machine_menu::info_rows(row.label(&ctx), &value).into();
         }
 
-        let value = menu::value(&row, &ctx)
-            .map(|value| value.text(UnitStyle::Compact))
-            .unwrap_or_default();
+        let value =
+            row.value(&ctx).map(|value| value.text(UnitStyle::Compact)).unwrap_or_default();
+        let (position, total) = screen.position.unwrap_or((1, 0));
 
-        let geo = menu::geometry(frame.id, &data);
         variegated_machine_menu::list_rows(
-            menu::title(frame.id, &data),
-            frame.nav.selected(),
-            geo.total_rows,
-            menu::label(&row, &ctx),
+            screen.title,
+            // `list_rows` takes a zero-based selection and prints it one-based; `position`
+            // is already one-based, for the panels that draw it directly.
+            position - 1,
+            total,
+            row.label(&ctx),
             &value,
         )
         .into()

@@ -629,6 +629,15 @@ pub fn pending_fetch(
 ///
 /// Looking a row up once and then asking it for its label, its value and its action is what
 /// keeps those three from disagreeing about what row 2 is.
+///
+/// `Clone` but not `Copy`: one variant owns a `heapless::String` for the Bluetooth name, which
+/// is sanitised to drawable ASCII as the row is resolved. That is also why
+/// [`crate::view::MenuRowView`] carries the row itself rather than a `&str` taken out of it.
+///
+/// No `PartialEq`: `RoutineParameter` has none, and it is a serialised, schema-generating type
+/// whose derives are a wider decision than a view model. Nothing compares rows -- the GS3
+/// compares its `MenuSnapshot` to decide whether to republish, and that is navigation state.
+#[derive(Debug, Clone)]
 pub enum MenuRow<'a> {
     /// A fixed row.
     Item(&'a MenuItem),

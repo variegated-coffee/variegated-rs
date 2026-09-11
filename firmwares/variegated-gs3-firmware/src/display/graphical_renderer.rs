@@ -33,6 +33,7 @@ use embassy_time::Instant;
 use crate::display::view;
 use crate::display_state::DisplayState;
 use crate::menu::{self, MENU_VISIBLE_ROWS, MenuContext, MenuId, MenuValue};
+use variegated_menu_content::view::EditorView;
 
 // The visible window's *size*, which is fixed. Where it sits is not: it is trimmed from the
 // menu and lives in `GraphicalDisplayState::window`, so the menu moves with the machine
@@ -174,7 +175,7 @@ impl GraphicalDisplayState {
             return display.clear(if lit { palette::INK } else { palette::SURFACE });
         }
 
-        if self.shared_state.menu.stack.is_open() {
+        if self.shared_state.menu.state.is_open() {
             instrumented_section!("Clear Display", {
                 display.clear(palette::SURFACE).ok();
             });
@@ -216,19 +217,16 @@ impl GraphicalDisplayState {
     /// It costs no flash write and no round trip: the live value arrives on the menu watch,
     /// which the display task already receives on every press.
     fn menu_window(&self) -> Window {
-        let Some(frame) = self.shared_state.menu.stack.top() else {
+        let Some(id) = self.shared_state.menu.state.top() else {
             return self.window();
         };
-        let Some(editor) = self
-            .shared_state
-            .menu
-            .editor
-            .and_then(menu::EditorState::number)
+        let Some(editor) =
+            self.shared_state.menu.state.editor().and_then(menu::EditorState::number)
         else {
             return self.window();
         };
         let origin = self.window().origin();
-        match frame.id {
+        match id {
             MenuId::EditPanelOriginX => Window::new(editor.value() as i32, origin.y),
             MenuId::EditPanelOriginY => Window::new(origin.x, editor.value() as i32),
             _ => self.window(),
@@ -242,7 +240,7 @@ impl GraphicalDisplayState {
     /// the previous one to find what to send, and that comparison is 143 KB whether or not
     /// anything moved.
     pub fn redraw_period_ms(&self) -> u32 {
-        if self.shared_state.menu.stack.is_open() || self.identify_until.is_some() {
+        if self.shared_state.menu.state.is_open() || self.identify_until.is_some() {
             // A menu moves when a button is pressed and an identify flash is a 4 Hz square
             // wave; neither is a value window this crate can pace.
             return 100;
@@ -277,15 +275,16 @@ impl GraphicalDisplayState {
         const MENU_TRACK_WIDTH: i32 = 3;
         const MENU_TRACK_HEIGHT: u32 = (MENU_ROW_HEIGHT * MENU_VISIBLE_ROWS as i32) as u32;
 
-        let Some(frame) = self.shared_state.menu.stack.top() else {
+        let data = self.shared_state.menu_data();
+        let Some(screen) = self.shared_state.menu.state.screen(&data, &crate::buttons::PANEL)
+        else {
             return Ok(());
         };
-        let data = self.shared_state.menu_data();
 
         type_scale::STATE_WORD
             .font()
             .render_aligned(
-                format_args!("{}", menu::title(frame.id, &data)),
+                format_args!("{}", screen.title),
                 Point::new(f.x + 4, f.y + 2),
                 VerticalPosition::Top,
                 HorizontalAlignment::Left,
@@ -295,12 +294,15 @@ impl GraphicalDisplayState {
             .ok();
 
         // An editor frame has no rows: one big value, and buttons that move it.
-        match frame.id.kind() {
-            menu::MenuKind::NumberEditor => {
-                return self.render_menu_editor(display, frame.id, &data);
+        match screen.editor {
+            Some(EditorView::Number { value, unit }) => {
+                return self.render_menu_editor(display, screen.id, value, unit);
             }
-            menu::MenuKind::TimeEditor => return self.render_menu_time_editor(display),
-            menu::MenuKind::List => {}
+            Some(EditorView::Time(time)) => {
+                return self.render_menu_time_editor(display, &time);
+            }
+            None if screen.kind != menu::MenuKind::List => return Ok(()),
+            None => {}
         }
 
         Line::new(
@@ -316,7 +318,6 @@ impl GraphicalDisplayState {
         .draw(display)
         .ok();
 
-        let geo = menu::geometry(frame.id, &data);
         // The renderer resolves the value column itself, per frame, from live `Status`. That
         // is what lets Wi-Fi Setup read OFF -> ON about a second after activation with no
         // button pressed in between.
@@ -339,11 +340,11 @@ impl GraphicalDisplayState {
         // the default state of every machine. Less stark here than on the character LCD,
         // since the title and separator are already drawn, but an empty box under a heading
         // still does not say whether the list is empty or still loading.
-        if geo.total_rows == 0 {
+        if let Some(empty) = screen.empty {
             type_scale::STEP_OTHER
                 .font()
                 .render_aligned(
-                    format_args!("{}", menu::empty_label(frame.id)),
+                    format_args!("{}", empty),
                     Point::new(f.x + 6, menu_first_row_y + MENU_ROW_BASELINE),
                     VerticalPosition::Baseline,
                     HorizontalAlignment::Left,
@@ -353,12 +354,9 @@ impl GraphicalDisplayState {
                 .ok();
         }
 
-        for (screen_row, index) in frame.nav.visible_range(geo).enumerate() {
-            let Some(row) = menu::row(frame.id, index, &data) else {
-                continue;
-            };
+        for (screen_row, row) in screen.rows.iter().enumerate() {
             let row_y = menu_first_row_y + screen_row as i32 * MENU_ROW_HEIGHT;
-            let selected = index == frame.nav.selected();
+            let selected = row.selected;
 
             // Weight carries rank within a size, the way it does on the machine panels: the
             // selected row is the bold 10 px face against the regular one, on a filled bar.
@@ -380,7 +378,7 @@ impl GraphicalDisplayState {
             };
 
             face.font().render_aligned(
-                format_args!("{}", menu::label(&row, &ctx)),
+                format_args!("{}", row.label(&ctx)),
                 Point::new(f.x + 6, row_y + MENU_ROW_BASELINE),
                 VerticalPosition::Baseline,
                 HorizontalAlignment::Left,
@@ -396,11 +394,10 @@ impl GraphicalDisplayState {
             // `render_aligned` right-aligns without clipping, so a 32-character SSID will
             // overrun into the label rather than truncating. The label is at most four
             // characters wide on this screen, which leaves room for one at this font size.
-            let info = menu::info_value(&row, &ctx, ssid);
+            let info = row.info(&ctx, ssid);
             // `Ascii`: this panel draws a degree sign as a ring rather than a glyph, and the
             // value column has no room for one. See `type_scale` for why that matters.
-            let value = menu::value(&row, &ctx);
-            let rendered = value.as_ref().map(|value| value.text(UnitStyle::Ascii));
+            let rendered = row.value(&ctx).map(|value| value.text(UnitStyle::Ascii));
             if let Some(text) = info.as_deref().or(rendered.as_deref()) {
                 type_scale::LABEL
                     .font()
@@ -423,7 +420,7 @@ impl GraphicalDisplayState {
         // answers `None` in that case, so the two static menus never draw one and the routines
         // list -- the first menu here that can exceed four rows -- does. Without it nothing on
         // screen says a fifth routine exists.
-        if let Some((thumb_y, thumb_height)) = frame.nav.thumb(geo, MENU_TRACK_HEIGHT) {
+        if let Some((thumb_y, thumb_height)) = screen.thumb(MENU_TRACK_HEIGHT) {
             Rectangle::new(
                 Point::new(
                     f.x + EFFECTIVE_WIDTH - MENU_TRACK_WIDTH,
@@ -445,7 +442,7 @@ impl GraphicalDisplayState {
         // the one screen that says so. A gesture with no visual affordance is otherwise only
         // discoverable by being told about it -- and the character LCD, which spends both of
         // its rows on context now, has nowhere to say it at all.
-        let hint = if matches!(frame.id, MenuId::Routines) {
+        let hint = if matches!(screen.id, MenuId::Routines) {
             "1 Up  2 Down  3 Select, hold Run  4 Back"
         } else {
             "1 Up   2 Down   3 Select   4 Back"
@@ -480,7 +477,8 @@ impl GraphicalDisplayState {
         &self,
         display: &mut D,
         menu: MenuId,
-        data: &menu::MenuData<'_>,
+        value: f32,
+        unit: Option<variegated_controller_lib::routine::ParameterUnit>,
     ) -> Result<(), D::Error>
     where
         D: DrawTarget<Color = Rgb565>,
@@ -493,20 +491,8 @@ impl GraphicalDisplayState {
             geometry::calibration_frame(window, display)?;
         }
 
-        // Nothing to edit means the frame was pushed without a value, which the button task
-        // does not do. Draw the hints anyway rather than an empty screen.
-        if let Some(editor) = self
-            .shared_state
-            .menu
-            .editor
-            .and_then(menu::EditorState::number)
         {
-            let unit = menu::editor_unit(menu, data);
-            let number = MenuValue::Number {
-                value: editor.value(),
-                unit,
-            }
-            .text(UnitStyle::Compact);
+            let number = MenuValue::Number { value, unit }.text(UnitStyle::Compact);
             let suffix = unit_suffix(unit, UnitStyle::Ascii);
 
             // Measured then placed, so the unit does not push the digits off centre.
@@ -581,7 +567,11 @@ impl GraphicalDisplayState {
     ///
     /// Muted rather than hidden, and rather than dimmed by half-drawing: the user has to see
     /// both fields at once to read the time they are setting.
-    fn render_menu_time_editor<D>(&self, display: &mut D) -> Result<(), D::Error>
+    fn render_menu_time_editor<D>(
+        &self,
+        display: &mut D,
+        time: &variegated_machine_menu::TimeEdit,
+    ) -> Result<(), D::Error>
     where
         D: DrawTarget<Color = Rgb565>,
     {
@@ -592,9 +582,7 @@ impl GraphicalDisplayState {
         /// The one they are not.
         const UNSELECTED: Rgb565 = palette::INK_FAINT;
 
-        // Nothing to edit means the frame was pushed without a value, which the button task
-        // does not do. Draw the hints anyway rather than an empty screen.
-        if let Some(time) = self.shared_state.menu.editor.and_then(menu::EditorState::time) {
+        {
             let face = &type_scale::PRIMARY_30;
             let text = time.text();
             let (start, end) = time.field_span();

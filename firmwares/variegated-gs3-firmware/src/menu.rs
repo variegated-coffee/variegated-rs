@@ -33,7 +33,7 @@ use variegated_controller_types::bluetooth::BluetoothPeripheralList;
 use variegated_controller_types::panel::{PanelDataPoints, PanelOrigin};
 use variegated_controller_types::routines::core::Routine;
 use variegated_controller_types::ImprovState;
-use variegated_machine_menu::{ParameterValues, ScheduleRows};
+use variegated_machine_menu::ScheduleRows;
 
 /// How long the value column waits for `Status` to confirm a provisioning command.
 ///
@@ -161,11 +161,10 @@ const _: () = {
     assert!(variegated_gs3_panel::Window::MAX_ORIGIN.y <= u8::MAX as i32);
 };
 
-/// This machine's menu stack, as published and as drawn.
-///
-/// Named for the same reason [`MenuSender`] is: it is written out in a task signature and is
-/// unreadable inline.
-pub type GsMenu = Menu;
+// `GsMenu` was this firmware's alias for the shared `MenuStack`. Nothing names it any more:
+// `MenuSnapshot` carries the whole `MenuMachine`, which owns the stack along with the editor
+// and the dialled values, so the three are published together rather than copied out
+// separately and reassembled by each reader.
 
 /// What the button task publishes for the displays to draw.
 ///
@@ -179,18 +178,15 @@ pub type GsMenu = Menu;
 /// compare equal to itself and pin the watch into republishing every iteration.
 #[derive(Debug, Clone, Copy, PartialEq, Default, defmt::Format)]
 pub struct MenuSnapshot {
-    /// Where the user is.
-    pub stack: GsMenu,
+    /// Where the user is, what is half-edited, and what has been dialled in.
+    ///
+    /// The whole machine rather than its three fields copied out separately. It is `Copy` and
+    /// free of clocks and channels precisely so that it can ride this watch, and carrying it
+    /// whole is what lets a display task ask it for a [`variegated_menu_content::MenuScreen`]
+    /// -- which is the same question the button task asks, answered by the same code.
+    pub state: variegated_menu_content::MenuMachine,
     /// Whether a provisioning command is still unconfirmed. See [`MenuContext::wifi_pending`].
     pub wifi_pending: bool,
-    /// What is being edited, when the top frame is an editor. See [`EditorState`].
-    pub editor: Option<EditorState>,
-    /// What has been dialled into the open routine's parameters.
-    ///
-    /// Carried rather than left in the button task because the parameter *list* has to draw
-    /// every value, not just the one being edited. Positional and `Copy`, which is what lets
-    /// this type stay a `Watch` payload.
-    pub values: ParameterValues,
     /// A refusal the operator should see, and when to stop showing it.
     ///
     /// **Not menu state**, and it is here anyway because this is the only thing the button
@@ -250,10 +246,8 @@ impl MenuSnapshot {
     /// Nothing open, nothing outstanding.
     pub fn closed() -> Self {
         Self {
-            stack: GsMenu::closed(),
+            state: variegated_menu_content::MenuMachine::closed(),
             wifi_pending: false,
-            editor: None,
-            values: ParameterValues::default(),
             notice: None,
         }
     }

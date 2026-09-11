@@ -156,7 +156,7 @@ use variegated_menu_content::MenuProfile;
 /// A `const` rather than a feature: both espresso firmwares are in `default-members`, so a
 /// bare `cargo build` compiles them in one cargo invocation and resolver 2 would unify a
 /// per-machine feature across both binaries. See `variegated-menu-content`'s crate docs.
-const PANEL: MenuProfile = MenuProfile::GS3;
+pub(crate) const PANEL: MenuProfile = MenuProfile::GS3;
 
 /// This panel's reading of the shared input vocabulary.
 ///
@@ -916,10 +916,8 @@ impl ButtonEventHandler {
     /// Where the menu is and what it is waiting for, for publication.
     pub fn menu_snapshot(&self) -> MenuSnapshot {
         MenuSnapshot {
-            stack: self.menu.stack(),
+            state: self.menu,
             wifi_pending: self.wifi_request.is_some(),
-            editor: self.menu.editor(),
-            values: self.menu.values(),
             notice: self.notice,
         }
     }
