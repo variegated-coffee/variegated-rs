@@ -1631,39 +1631,12 @@ impl DisplayController {
     }
     
     async fn render_config_value_edit(&mut self, config_type: &ConfigEditType, current_value: f32) {
-        use crate::list_menu::{PidConfigType, PidTermType, PidComponentType};
-        
         // Generate appropriate title and unit based on config type
         let (title, unit) = match config_type {
             ConfigEditType::BoilerTemperature => ("Boiler Temperature", "°C"),
             ConfigEditType::SteamTemperature => ("Steam Temperature", "°C"),
-            ConfigEditType::PidParameter(pid_type, term, component) => {
-                let pid_name = match pid_type {
-                    PidConfigType::BoilerTemperature => "Boiler Temp",
-                    PidConfigType::PumpFlowRate => "Flow Rate", 
-                    PidConfigType::PumpOutputFlowRate => "Output Flow",
-                    PidConfigType::PumpPressure => "Pressure",
-                };
-                
-                let term_name = match term {
-                    PidTermType::Kp => "kP",
-                    PidTermType::Ki => "kI", 
-                    PidTermType::Kd => "kD",
-                };
-                
-                let component_name = match component {
-                    PidComponentType::PositiveScale => "Pos Scale",
-                    PidComponentType::NegativeScale => "Neg Scale",
-                    PidComponentType::UpperLimit => "Upper Lim",
-                    PidComponentType::LowerLimit => "Lower Lim",
-                };
-                
-                let full_title = format!("{} {} {}", pid_name, term_name, component_name);
-                
-                return self.render_config_value_edit_with_title(&full_title, current_value, "").await;
-            }
         };
-        
+
         self.render_config_value_edit_with_title(title, current_value, unit).await;
     }
     

@@ -1,42 +1,16 @@
 use alloc::vec::Vec;
-use alloc::vec;
 use alloc::{string::{String, ToString}};
 use defmt::Format;
 use variegated_controller_types::{Status, RoutineIndex};
 use variegated_controller_lib::routine::RoutineRepository as RoutineRepositoryTrait;
 use variegated_machine_menu::routine_rows;
-use variegated_menu::{ListGeometry, ListNav};
+use variegated_menu::ListGeometry;
 use crate::RoutineRepository;
 
 #[derive(Debug, Clone, Copy, PartialEq, Format)]
 pub enum ListMenuType {
     Routines,
     Settings,
-    PidConfig(PidConfigType),           // PID main menu (kP, kI, kD)
-    PidTermConfig(PidConfigType, PidTermType), // PID term submenu
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Format)]
-pub enum PidConfigType {
-    BoilerTemperature,
-    PumpFlowRate,
-    PumpOutputFlowRate,
-    PumpPressure,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Format)]
-pub enum PidTermType {
-    Kp,
-    Ki,
-    Kd,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Format)]
-pub enum PidComponentType {
-    PositiveScale,
-    NegativeScale,
-    UpperLimit,
-    LowerLimit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Format)]
@@ -52,13 +26,6 @@ pub enum MenuItemId {
     /// steam boiler. Nothing on this display could reach it before, which is how it stayed
     /// at its `Off` default and made the steam switch a no-op.
     SettingsSteamTemperature,
-    SettingsBoilerTemperaturePID,
-    SettingsPumpFlowRatePID,
-    SettingsPumpOutputFlowRatePID,
-    SettingsPumpPressurePID,
-    PidTerm(PidTermType),
-    PidComponent(PidComponentType),
-    PidResetParameters,
 }
 
 struct SettingsMenuDefinition {
@@ -95,22 +62,14 @@ const SETTINGS_MENU_ITEMS: &[SettingsMenuDefinition] = &[
         label: "Steam Temperature",
         id: MenuItemId::SettingsSteamTemperature,
     },
-    SettingsMenuDefinition {
-        label: "Boiler Temp PID",
-        id: MenuItemId::SettingsBoilerTemperaturePID,
-    },
-    SettingsMenuDefinition {
-        label: "Pump Flow PID",
-        id: MenuItemId::SettingsPumpFlowRatePID,
-    },
-    SettingsMenuDefinition {
-        label: "Pump Output PID",
-        id: MenuItemId::SettingsPumpOutputFlowRatePID,
-    },
-    SettingsMenuDefinition {
-        label: "Pump Pressure PID",
-        id: MenuItemId::SettingsPumpPressurePID,
-    },
+    // The four PID subtrees were here: twelve submenus, forty-eight editors and four resets,
+    // reached by turning a knob. They are gone, and tuning stays in the web UI where
+    // MENU-STRUCTURE.md §4 already put it. The argument there is about the GS3's four buttons
+    // and applies harder to one knob: a PID target is three terms, each with a positive scale,
+    // a negative scale and two limits.
+    //
+    // Nothing is lost that was reachable any other way -- `SetPidParameters` is unchanged, and
+    // it is the command the web UI already sends.
 ];
 
 #[derive(Debug, Clone)]
@@ -168,26 +127,6 @@ impl ListMenuType {
         match self {
             ListMenuType::Routines => "Routines",
             ListMenuType::Settings => "Settings",
-            ListMenuType::PidConfig(pid_type) => match pid_type {
-                PidConfigType::BoilerTemperature => "Boiler Temp PID",
-                PidConfigType::PumpFlowRate => "Pump Flow PID",
-                PidConfigType::PumpOutputFlowRate => "Pump Output PID",
-                PidConfigType::PumpPressure => "Pump Pressure PID",
-            },
-            ListMenuType::PidTermConfig(pid_type, term) => match (pid_type, term) {
-                (PidConfigType::BoilerTemperature, PidTermType::Kp) => "Boiler Temp kP",
-                (PidConfigType::BoilerTemperature, PidTermType::Ki) => "Boiler Temp kI",
-                (PidConfigType::BoilerTemperature, PidTermType::Kd) => "Boiler Temp kD",
-                (PidConfigType::PumpFlowRate, PidTermType::Kp) => "Flow Rate kP",
-                (PidConfigType::PumpFlowRate, PidTermType::Ki) => "Flow Rate kI",
-                (PidConfigType::PumpFlowRate, PidTermType::Kd) => "Flow Rate kD",
-                (PidConfigType::PumpOutputFlowRate, PidTermType::Kp) => "Output Flow kP",
-                (PidConfigType::PumpOutputFlowRate, PidTermType::Ki) => "Output Flow kI",
-                (PidConfigType::PumpOutputFlowRate, PidTermType::Kd) => "Output Flow kD",
-                (PidConfigType::PumpPressure, PidTermType::Kp) => "Pressure kP",
-                (PidConfigType::PumpPressure, PidTermType::Ki) => "Pressure kI",
-                (PidConfigType::PumpPressure, PidTermType::Kd) => "Pressure kD",
-            },
         }
     }
     
@@ -199,14 +138,6 @@ impl ListMenuType {
         match self {
             ListMenuType::Routines => crate::rotary::UIState::Idle(crate::rotary::IdleSubState::RoutineMenuSelected),
             ListMenuType::Settings => crate::rotary::UIState::Idle(crate::rotary::IdleSubState::SettingsMenuSelected),
-            ListMenuType::PidConfig(_) => {
-                // Go back to Settings menu
-                crate::rotary::UIState::ListMenu(ListMenuType::Settings, ListNav::new(), None, None)
-            },
-            ListMenuType::PidTermConfig(pid_type, _) => {
-                // Go back to PID Config menu for this PID type
-                crate::rotary::UIState::ListMenu(ListMenuType::PidConfig(*pid_type), ListNav::new(), None, None)
-            },
         }
     }
     
@@ -258,23 +189,6 @@ impl ListMenuType {
                     })
                     .collect()
             }
-            ListMenuType::PidConfig(_pid_type) => {
-                vec![
-                    ListMenuItem { label: "kP".to_string(), id: MenuItemId::PidTerm(PidTermType::Kp), runnable: true },
-                    ListMenuItem { label: "kI".to_string(), id: MenuItemId::PidTerm(PidTermType::Ki), runnable: true },
-                    ListMenuItem { label: "kD".to_string(), id: MenuItemId::PidTerm(PidTermType::Kd), runnable: true },
-                    ListMenuItem { label: "Reset parameters".to_string(), id: MenuItemId::PidResetParameters, runnable: true },
-                ]
-            }
-            ListMenuType::PidTermConfig(_pid_type, _term) => {
-                // TODO: Get current values from status and display them
-                vec![
-                    ListMenuItem { label: "Positive Scale".to_string(), id: MenuItemId::PidComponent(PidComponentType::PositiveScale), runnable: true },
-                    ListMenuItem { label: "Negative Scale".to_string(), id: MenuItemId::PidComponent(PidComponentType::NegativeScale), runnable: true },
-                    ListMenuItem { label: "Upper Limit".to_string(), id: MenuItemId::PidComponent(PidComponentType::UpperLimit), runnable: true },
-                    ListMenuItem { label: "Lower Limit".to_string(), id: MenuItemId::PidComponent(PidComponentType::LowerLimit), runnable: true },
-                ]
-            }
         }
     }
     
@@ -295,8 +209,6 @@ impl ListMenuType {
                 }
             }
             ListMenuType::Settings => SETTINGS_MENU_ITEMS.len(),
-            ListMenuType::PidConfig(_) => 4, // kP, kI, kD, Reset parameters
-            ListMenuType::PidTermConfig(_, _) => 4, // Positive Scale, Negative Scale, Upper Limit, Lower Limit
         }
     }
     
@@ -309,24 +221,6 @@ impl ListMenuType {
             }
             ListMenuType::Settings => {
                 SETTINGS_MENU_ITEMS.get(item_index).map(|item| item.id)
-            }
-            ListMenuType::PidConfig(_) => {
-                match item_index {
-                    0 => Some(MenuItemId::PidTerm(PidTermType::Kp)),
-                    1 => Some(MenuItemId::PidTerm(PidTermType::Ki)),
-                    2 => Some(MenuItemId::PidTerm(PidTermType::Kd)),
-                    3 => Some(MenuItemId::PidResetParameters),
-                    _ => None,
-                }
-            }
-            ListMenuType::PidTermConfig(_, _) => {
-                match item_index {
-                    0 => Some(MenuItemId::PidComponent(PidComponentType::PositiveScale)),
-                    1 => Some(MenuItemId::PidComponent(PidComponentType::NegativeScale)),
-                    2 => Some(MenuItemId::PidComponent(PidComponentType::UpperLimit)),
-                    3 => Some(MenuItemId::PidComponent(PidComponentType::LowerLimit)),
-                    _ => None,
-                }
             }
         }
     }

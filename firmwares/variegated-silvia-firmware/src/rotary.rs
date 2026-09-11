@@ -9,9 +9,9 @@ use embassy_sync::channel::Sender;
 use embassy_time::Timer;
 use embedded_hal::digital::InputPin;
 use embedded_hal_async::digital::Wait;
-use variegated_controller_types::{BoilerControlMode, BoilerControlTargetValuesUpdate, Configuration, InputCommand, MachineCommand, MachineMode, PidParameters, PidParameterTarget, RoutineIndex, Status};
+use variegated_controller_types::{BoilerControlMode, BoilerControlTargetValuesUpdate, Configuration, InputCommand, MachineCommand, MachineMode, RoutineIndex, Status};
 use crate::{RoutineRepository, StatusSubscriber, ConfigurationSubscriber};
-use crate::list_menu::{ListMenuType, ListMenuItem, MenuItemId, PidConfigType, PidTermType, PidComponentType};
+use crate::list_menu::{ListMenuType, ListMenuItem, MenuItemId};
 use variegated_machine_menu::{
     boiler_temperature_adjustable, parameter_bounds, parameter_geometry, parameter_row,
     FreeBrewMeasurements, FreeBrewState, ParameterListChrome, ParameterRow, ParameterValues,
@@ -33,7 +33,6 @@ pub(crate) enum ConfigEditType {
     /// Boiler index 1 — the virtual steam boiler, i.e. what the one element holds while the
     /// machine is in steam mode.
     SteamTemperature,
-    PidParameter(PidConfigType, PidTermType, PidComponentType),
 }
 
 #[derive(Debug, Format, Default, Copy, Clone, PartialEq)]
@@ -294,31 +293,6 @@ pub async fn handle_menu_item_activation(
             // This is now handled inline in the match statement to have access to configuration
             None
         },
-        MenuItemId::SettingsBoilerTemperaturePID => {
-            Some(enter_list_menu(ListMenuType::PidConfig(PidConfigType::BoilerTemperature), routine_repository, None, None).await)
-        },
-        MenuItemId::SettingsPumpFlowRatePID => {
-            Some(enter_list_menu(ListMenuType::PidConfig(PidConfigType::PumpFlowRate), routine_repository, None, None).await)
-        },
-        MenuItemId::SettingsPumpOutputFlowRatePID => {
-            Some(enter_list_menu(ListMenuType::PidConfig(PidConfigType::PumpOutputFlowRate), routine_repository, None, None).await)
-        },
-        MenuItemId::SettingsPumpPressurePID => {
-            Some(enter_list_menu(ListMenuType::PidConfig(PidConfigType::PumpPressure), routine_repository, None, None).await)
-        },
-        MenuItemId::PidTerm(_term) => {
-            // This will be called from PID config menu, need to get the PID type from context
-            // For now, we'll handle this in the button press logic where we have more context
-            None
-        },
-        MenuItemId::PidComponent(_component) => {
-            // This will be handled in button press logic where we have the full context
-            None
-        },
-        MenuItemId::PidResetParameters => {
-            // This will be handled in button press logic where we have the full context
-            None
-        },
     };
     
     info!("New state set");
@@ -551,31 +525,19 @@ where
 
                         // The temperatures stop where the controller's interlock would cut
                         // heating anyway; a target above it can only produce an element that
-                        // runs to the limit and shuts off. PID terms keep the old open-ended
-                        // behaviour -- there is no principled ceiling for a gain.
+                        // runs to the limit and shuts off.
                         //
-                        // The lower bounds are the substantive change. `-100` used to be the
-                        // floor for *every* quantity edited here, which made it possible to dial
-                        // a brew setpoint to -100 degrees C. It now applies only to the PID
-                        // components, which can legitimately be negative; picking real PID limits
-                        // is a domain question and a separate conversation.
-                        // The half-degree step and the zero floor are shared with the GS3's
-                        // brew-temperature editor; only the ceiling is this machine's.
+                        // Both editors now go through the shared table. The hand-rolled
+                        // `Adjustable::new(value, -100.0, f32::INFINITY, step)` that sat beside
+                        // them was the PID components', and it is gone with them -- along with
+                        // the `-100` floor that had once applied to *every* quantity edited
+                        // here, brew setpoints included.
                         let mut a = match config_type {
                             ConfigEditType::BoilerTemperature => {
                                 boiler_temperature_adjustable(*current_value, MAX_BREW_TEMPERATURE)
                             }
                             ConfigEditType::SteamTemperature => {
                                 boiler_temperature_adjustable(*current_value, MAX_STEAM_TEMPERATURE)
-                            }
-                            ConfigEditType::PidParameter(_, _, component) => {
-                                let step = match component {
-                                    PidComponentType::PositiveScale
-                                    | PidComponentType::NegativeScale => 0.1,
-                                    PidComponentType::UpperLimit
-                                    | PidComponentType::LowerLimit => 1.0,
-                                };
-                                Adjustable::new(*current_value, -100.0, f32::INFINITY, step)
                             }
                         };
                         match direction {
@@ -729,105 +691,6 @@ where
                                         previous_menu_type: menu_type,
                                         previous_menu_state: *nav,
                                     };
-                                },
-                                MenuItemId::PidTerm(term) => {
-                                    // We need to know which PID type we're in
-                                    if let ListMenuType::PidConfig(pid_type) = menu_type {
-                                        // Store parent menu state, so backing out lands on the
-                                        // row that was left rather than on row 0.
-                                        let parent_state = Some(Box::new((menu_type, *nav)));
-                                        self.status.state = enter_list_menu(
-                                            ListMenuType::PidTermConfig(pid_type, term),
-                                            self.routine_repository,
-                                            parent_state,
-                                            Some(&self.current_status),
-                                        ).await;
-                                    }
-                                },
-                                MenuItemId::PidResetParameters => {
-                                    // We need to know which PID type we're in
-                                    if let ListMenuType::PidConfig(pid_type) = menu_type {
-                                        // Get default PID parameters based on type
-                                        use variegated_controller_types::{PidParameters, PidTerm, PidLimits};
-                                        
-                                        let default_params = match pid_type {
-                                            PidConfigType::BoilerTemperature => PidParameters {
-                                                kp: PidTerm::new(3.0, PidLimits::default()),
-                                                ki: PidTerm::new(0.01, PidLimits::new_with_limits(-10.0, 10.0).unwrap()),
-                                                kd: PidTerm::new(30.0, PidLimits::new_with_limits(-10.0, 10.0).unwrap())
-                                            },
-                                            PidConfigType::PumpFlowRate | PidConfigType::PumpOutputFlowRate | PidConfigType::PumpPressure => PidParameters {
-                                                kp: PidTerm::new(10.0, PidLimits::default()),
-                                                ki: PidTerm::new(0.01, PidLimits::new_with_limits(-50.0, 80.0).unwrap()),
-                                                kd: PidTerm::new(30.0, PidLimits::new_with_limits(-10.0, 10.0).unwrap())
-                                            },
-                                        };
-                                        
-                                        // Send command to reset PID parameters
-                                        let target = match pid_type {
-                                            PidConfigType::BoilerTemperature => PidParameterTarget::BoilerTemperature(0),
-                                            PidConfigType::PumpFlowRate => PidParameterTarget::GroupFlowRate(0),
-                                            PidConfigType::PumpOutputFlowRate => PidParameterTarget::GroupOutputFlowRate(0),
-                                            PidConfigType::PumpPressure => PidParameterTarget::GroupPressure(0),
-                                        };
-                                        
-                                        self.command_sender.send(
-                                            MachineCommand::SetPidParameters(target, default_params)
-                                        ).await;
-                                        
-                                        info!("Reset PID parameters for {:?} to defaults", pid_type);
-                                    }
-                                },
-                                MenuItemId::PidComponent(component) => {
-                                    // We need to know which PID type and term we're in
-                                    if let ListMenuType::PidTermConfig(pid_type, term) = menu_type {
-                                        // Get current value from configuration
-                                        let current_value = if let Some(ref config) = self.current_configuration {
-                                            let params = match pid_type {
-                                                PidConfigType::BoilerTemperature => {
-                                                    config.get_boiler_configuration(0)
-                                                        .map(|bc| &bc.temperature_pid_parameters)
-                                                },
-                                                PidConfigType::PumpFlowRate => {
-                                                    config.get_group_configuration(0)
-                                                        .map(|gc| &gc.flow_rate_pid_parameters)
-                                                },
-                                                PidConfigType::PumpOutputFlowRate => {
-                                                    config.get_group_configuration(0)
-                                                        .map(|gc| &gc.output_flow_rate_pid_parameters)
-                                                },
-                                                PidConfigType::PumpPressure => {
-                                                    config.get_group_configuration(0)
-                                                        .map(|gc| &gc.pressure_pid_parameters)
-                                                },
-                                            };
-
-                                            if let Some(params) = params {
-                                                let term_value = match term {
-                                                    PidTermType::Kp => &params.kp,
-                                                    PidTermType::Ki => &params.ki,
-                                                    PidTermType::Kd => &params.kd,
-                                                };
-
-                                                match component {
-                                                    PidComponentType::PositiveScale => term_value.positive_scale,
-                                                    PidComponentType::NegativeScale => term_value.negative_scale,
-                                                    PidComponentType::UpperLimit => 100.0, // TODO: Need getter methods in PID lib
-                                                    PidComponentType::LowerLimit => -100.0, // TODO: Need getter methods in PID lib
-                                                }
-                                            } else {
-                                                1.0 // Default fallback
-                                            }
-                                        } else {
-                                            1.0 // No configuration available yet
-                                        };
-                                        self.status.state = UIState::ConfigValueEdit {
-                                            config_type: ConfigEditType::PidParameter(pid_type, term, component),
-                                            current_value,
-                                            previous_menu_type: menu_type,
-                                            previous_menu_state: *nav,
-                                        };
-                                    }
                                 },
                                 _ => {
                                     if let Some(new_state) = handle_menu_item_activation(
@@ -991,71 +854,6 @@ where
                                     )
                                 ).await;
                             },
-                            ConfigEditType::PidParameter(pid_type, term, component) => {
-                                use crate::list_menu::{PidConfigType, PidTermType, PidComponentType};
-                                use variegated_controller_types::PidParameterTarget;
-                                
-                                // Get current PID parameters from configuration
-                                let mut updated_params = if let Some(ref config) = self.current_configuration {
-                                    match pid_type {
-                                        PidConfigType::BoilerTemperature => {
-                                            config.get_boiler_configuration(0)
-                                                .map(|bc| bc.temperature_pid_parameters.clone())
-                                                .unwrap_or_default()
-                                        },
-                                        PidConfigType::PumpFlowRate => {
-                                            config.get_group_configuration(0)
-                                                .map(|gc| gc.flow_rate_pid_parameters.clone())
-                                                .unwrap_or_default()
-                                        },
-                                        PidConfigType::PumpOutputFlowRate => {
-                                            config.get_group_configuration(0)
-                                                .map(|gc| gc.output_flow_rate_pid_parameters.clone())
-                                                .unwrap_or_default()
-                                        },
-                                        PidConfigType::PumpPressure => {
-                                            config.get_group_configuration(0)
-                                                .map(|gc| gc.pressure_pid_parameters.clone())
-                                                .unwrap_or_default()
-                                        },
-                                    }
-                                } else {
-                                    // No configuration available yet, use defaults
-                                    PidParameters::default()
-                                };
-                                
-                                // Modify the specific parameter component
-                                let term_ref = match term {
-                                    PidTermType::Kp => &mut updated_params.kp,
-                                    PidTermType::Ki => &mut updated_params.ki, 
-                                    PidTermType::Kd => &mut updated_params.kd,
-                                };
-                                
-                                match component {
-                                    PidComponentType::PositiveScale => term_ref.positive_scale = current_value,
-                                    PidComponentType::NegativeScale => term_ref.negative_scale = current_value,
-                                    PidComponentType::UpperLimit => {
-                                        let _ = term_ref.limits.try_set_upper(current_value);
-                                    },
-                                    PidComponentType::LowerLimit => {
-                                        let _ = term_ref.limits.try_set_lower(current_value);
-                                    },
-                                }
-                                
-                                // Send the updated parameters
-                                let target = match pid_type {
-                                    PidConfigType::BoilerTemperature => PidParameterTarget::BoilerTemperature(0),
-                                    PidConfigType::PumpFlowRate => PidParameterTarget::GroupFlowRate(0), 
-                                    PidConfigType::PumpOutputFlowRate => PidParameterTarget::GroupOutputFlowRate(0),
-                                    PidConfigType::PumpPressure => PidParameterTarget::GroupPressure(0),
-                                };
-                                
-                                self.command_sender.send(
-                                    MachineCommand::SetPidParameters(target, updated_params)
-                                ).await;
-                                
-                                info!("Updated PID parameter: {:?} {:?} {:?} = {}", pid_type, term, component, current_value);
-                            }
                         }
                         
                         // Return to previous menu, on the row it was left on -- so not
