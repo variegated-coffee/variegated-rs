@@ -203,6 +203,20 @@ fn status_maximal() -> Status {
                         value: 4.0,
                         binding: true,
                     }),
+                    // The model's own answer for this fixture rather than an arbitrary number:
+                    // 0.241 * 1937.5/60 - 0.719 * 9.0 = 1.311, and 1.3125 is the nearest value
+                    // exact in f32. A fixture that contradicted its own rpm and pressure would
+                    // show a generated client the wrong relationship between three fields.
+                    pump_flow_rate: Some(1.3125),
+                    // Between the flowmeter's 2.5 and the pump's 1.3125, which is what fusing
+                    // the two has to land on. Deliberately not the `Some(0.0)` the firmware
+                    // writes today -- this file describes the schema, and zero is what a
+                    // dropped field produces by accident.
+                    fused_input_flow_rate: Some(2.375),
+                    // Between input 2.5 and output 1.5, and distinct from the field above:
+                    // adjacent same-shape `Option<f32>`s make a transposition invisible unless
+                    // the values differ.
+                    fused_universal_flow_rate: Some(1.875),
                 },
             )
             .expect("fits");
@@ -861,6 +875,20 @@ pub fn canonical_shot() -> ShotLog {
             value: 2.75,
             binding: true,
         }),
+        // The first version 11 field, and the first *derived* value in this fixture. Computed
+        // from the sample's own rpm and pressure rather than pinned to a constant, because
+        // `pressure` is a parameter here: a fixed number would contradict itself on every
+        // sample but one, and this fixture's whole job is to show a client what the fields
+        // mean in relation to each other. The model and its clamp live in
+        // `variegated_controller_lib::command::status::pump_flow_rate`; it is spelled out
+        // rather than called because this crate does not depend on the controller library.
+        pump_flow_rate: Some((0.241 * 1937.5 / 60.0 - 0.719 * pressure).max(0.0)),
+        // The two placeholders. `Some(0.0)` is what the firmware writes today, but this file
+        // describes the schema rather than the current build, and an all-zero float is the one
+        // value a dropped field produces by accident. Distinct from each other for the same
+        // reason: adjacent same-shape `Option<f32>`s hide a transposition when they agree.
+        fused_input_flow_rate: Some(2.375),
+        fused_universal_flow_rate: Some(1.875),
     };
 
     let sample_at = |t: u64, brewing: bool, pressure: f32, flow_out: f32| {

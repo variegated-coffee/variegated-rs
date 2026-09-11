@@ -866,7 +866,10 @@ export const GroupStatusSchema = struct({
   previous_brew: option(PreviousBrewInfoSchema),
   pump_rpm: option(f32()),
   brew_control_target: option(BrewControlTargetSchema),
-  brew_limit: option(BrewLimitStatusSchema)
+  brew_limit: option(BrewLimitStatusSchema),
+  pump_flow_rate: option(f32()),
+  fused_input_flow_rate: option(f32()),
+  fused_universal_flow_rate: option(f32())
 });
 
 export const RoutineExitSchema = struct({

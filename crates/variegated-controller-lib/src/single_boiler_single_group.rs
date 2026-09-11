@@ -1153,6 +1153,18 @@ impl<
             brew_control_target: self.last_brew_target,
             // Set by `update_pump`, which is the only place that knows whether the limit won.
             brew_limit: self.last_brew_limit,
+            // `None` on every machine this controller currently runs, for the same reason
+            // `pump_rpm` above is: the model needs a tacho, and no single-boiler firmware
+            // passes one. Wiring a tacho makes this start reporting with no change here.
+            pump_flow_rate: command::status::pump_flow_rate(
+                self.group.get_pump_rpm(),
+                self.group.get_pressure(),
+            ),
+            // Placeholders until sensor fusion lands. `Some(0.0)` rather than `None` so a
+            // build that computes fusion and currently says zero stays distinguishable from a
+            // build that predates the field. See the version 11 entry in `shot_log.rs`.
+            fused_input_flow_rate: Some(0.0),
+            fused_universal_flow_rate: Some(0.0),
         };
 
         // **Publishes an empty peripheral map, where the dual-boiler carries the reported one

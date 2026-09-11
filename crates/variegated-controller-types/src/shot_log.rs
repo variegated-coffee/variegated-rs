@@ -813,7 +813,38 @@ pub enum ShotLogEvent {
 ///
 ///   Both are `None` on a machine with no scale and no volume measurement, which is an
 ///   ordinary shot rather than a broken one — see the note on the fields themselves.
-pub const SHOT_LOG_FORMAT_VERSION: u32 = 10;
+/// - **11** — `GroupSample` gained three flows: `pump_flow_rate`, `fused_input_flow_rate` and
+///   `fused_universal_flow_rate`.
+///
+///   The first is a *derived* quantity, and the first of its kind recorded here — what the
+///   pump should have been delivering, modelled from its tacho and the pressure it was working
+///   against. It is worth recording next to the flowmeter rather than instead of it: the two
+///   agree at steady state and diverge during a pressure ramp, and the divergence is the part
+///   that says something. `None` on a machine with no tacho.
+///
+///   **The other two are placeholders, `Some(0.0)` in every file written today.** Sensor
+///   fusion is not implemented. They are here now because the migration is what a format
+///   change costs, not the number of fields in it — a bump means this version, the debug
+///   protocol's, the uplink's, three regenerated schema files, a new adapter and a golden
+///   round. Paying it once now means fusion lands as a consumer-side change with no format
+///   work at all. Version 5 made the same argument for batching.
+///
+///   `Some(0.0)` rather than `None` deliberately: on a mixed fleet, "this build computes
+///   fusion and it currently says zero" and "this build predates fusion" are different
+///   statements, and only the first is recoverable from a present-but-zero field.
+///
+///   Positionally this is the ordinary case rather than 9's or 10's mild one. `GroupSample` is
+///   not last in the file — `water_tap_samples` follows the group map inside every
+///   `ShotLogSample` — so a version 10 file read as 11 consumes the water-tap map's length
+///   byte as `pump_flow_rate`'s option tag and desynchronises every sample after it. What
+///   refuses it first is the version check, held by `GOLDEN_V10` and
+///   `a_version_10_file_is_refused_by_its_version`.
+///
+///   `DEBUG_PROTOCOL_VERSION` moves to `0x9B` and `UPLINK_SCHEMA_VERSION` to 3 alongside this,
+///   since the same three fields are appended to `GroupStatus`. Three independent version
+///   spaces guarding three different artifacts — the card, the wire and the uplink — that
+///   happen to move together here, as the `0x94` entry records.
+pub const SHOT_LOG_FORMAT_VERSION: u32 = 11;
 
 /// Complete runtime log for a single shot execution (routine or manual)
 ///
@@ -1094,6 +1125,39 @@ pub struct GroupSample {
     /// the file, so an older file read as this version consumes the water-tap map's length
     /// byte as this field's option tag. The version check refuses it first.
     pub brew_limit: Option<crate::BrewLimitStatus>,
+    /// What the pump was delivering, modelled from its rpm and the pressure it worked against.
+    ///
+    /// Derived rather than measured -- see
+    /// `variegated_controller_lib::command::status::pump_flow_rate` for the two fitted
+    /// constants and why the result is clamped at zero. `None` on a machine with no tacho,
+    /// which is a different statement from a pump that was stopped.
+    ///
+    /// Recorded alongside [`Self::input_flow_rate`] rather than in place of it on purpose:
+    /// the flowmeter says what moved, this says what the pump should have moved, and a shot
+    /// where the two diverge is a shot with something to explain.
+    ///
+    /// Appended, with the same caveat as the fields above: `GroupSample` is not last in the
+    /// file, so a version 10 file read as version 11 consumes the water-tap map's length byte
+    /// as this field's option tag. The version check refuses it first.
+    pub pump_flow_rate: Option<FlowRateType>,
+    /// Input flow with the flowmeter and the pump model fused into one estimate.
+    ///
+    /// **`Some(0.0)` in every file written today.** Sensor fusion is not implemented yet; the
+    /// field is here so that implementing it is not a second format change. See the version 11
+    /// entry on [`SHOT_LOG_FORMAT_VERSION`] for the reasoning.
+    ///
+    /// Appended, with the same positional caveat as [`Self::pump_flow_rate`].
+    pub fused_input_flow_rate: Option<FlowRateType>,
+    /// A single fused flow for the group, drawing on whichever inputs the machine has.
+    ///
+    /// "Universal" names *which paths were fused*, and is not a supertype of
+    /// [`Self::fused_input_flow_rate`]: this one may draw on the scale and the output
+    /// flowmeter as well as the input side.
+    ///
+    /// **`Some(0.0)` in every file written today**, for the same reason as the field above.
+    ///
+    /// Appended, with the same positional caveat as [`Self::pump_flow_rate`].
+    pub fused_universal_flow_rate: Option<FlowRateType>,
 }
 
 /// Water tap sensor readings at a point in time
@@ -1467,6 +1531,24 @@ mod shot_log_sample_tests {
                         value: 2.75,
                         binding: true,
                     }),
+                    // 1.625 is 0x3FD00000, exact and distinct like the rest. Chosen to be
+                    // the model's own answer for this sample rather than an arbitrary value:
+                    // 0.241 * 1937.5/60 - 0.719 * 8.5 = 1.671, and 1.625 is the nearest value
+                    // that is exact in f32. A fixture whose pump flow contradicted its own
+                    // rpm and pressure would teach the next reader the wrong model.
+                    pump_flow_rate: Some(1.625),
+                    // 2.125 is 0x40080000. Set between the flowmeter's 2.25 and the pump's
+                    // 1.625, which is what a fusion of the two has to be.
+                    //
+                    // Deliberately *not* the `Some(0.0)` the firmware writes today: this
+                    // fixture describes the format, not the current build, and zero is the one
+                    // bit pattern a dropped field produces by accident.
+                    fused_input_flow_rate: Some(2.125),
+                    // 1.875 is 0x3FF00000, and sits between input 2.25 and output 1.75 for the
+                    // same reason. Distinct from `fused_input_flow_rate` above because the two
+                    // are adjacent same-shape `Option<f32>`s -- equal values here would make a
+                    // transposition between them invisible.
+                    fused_universal_flow_rate: Some(1.875),
                 },
             )
             .unwrap();
@@ -1556,6 +1638,11 @@ mod shot_log_sample_tests {
         assert_eq!(group.extracted_solids, Some(7.75));
         assert_eq!(group.output_volume, Some(38.5));
         assert_eq!(group.pump_rpm, Some(1937.5));
+        // All three version 11 flows, with three distinct values: they are adjacent
+        // `Option<f32>`s and a transposition between them is otherwise invisible.
+        assert_eq!(group.pump_flow_rate, Some(1.625));
+        assert_eq!(group.fused_input_flow_rate, Some(2.125));
+        assert_eq!(group.fused_universal_flow_rate, Some(1.875));
 
         // The annotation block leads the file, so a note that survives says the very first
         // thing after the version decoded at the right width.
@@ -1864,12 +1951,65 @@ mod shot_log_sample_tests {
         0x01, 0x00, 0x80, 0x2b, 0x42, 0x00, 0x00,
     ];
 
+    /// The same shot under version 11.
+    ///
+    /// **Fifteen bytes longer than [`GOLDEN_V10`], and every one of them at the end of the
+    /// group sample rather than the end of the file.** Version 11 appended `pump_flow_rate`,
+    /// `fused_input_flow_rate` and `fused_universal_flow_rate` to `GroupSample`:
+    /// `0x01 0x00 0x00 0xd0 0x3f` (`Some(1.625)`), `0x01 0x00 0x00 0x08 0x40`
+    /// (`Some(2.125)`) and `0x01 0x00 0x00 0xf0 0x3f` (`Some(1.875)`), sitting immediately
+    /// after `brew_limit`'s `binding` byte and immediately before the water-tap map's length.
+    ///
+    /// That position is what makes the bump the ordinary dangerous kind rather than 9's or
+    /// 10's mild one. `GroupSample` is not last in the file, so a version 10 file read as 11
+    /// takes the water-tap map's length as `pump_flow_rate`'s option tag and desynchronises
+    /// into a plausible shot instead of running out of bytes. The version check is what
+    /// refuses it, and [`GOLDEN_V10`] plus
+    /// `a_version_10_file_is_refused_by_its_version` are what keep that check honest.
+    const GOLDEN_V11: &[u8] = &[
+        0x0b, 0x00, 0x01, 0x26, 0x42, 0x65, 0x72, 0x67, 0x61, 0x6d, 0x6f, 0x74,
+        0x2c, 0x20, 0x72, 0x65, 0x64, 0x20, 0x61, 0x70, 0x70, 0x6c, 0x65, 0x2c,
+        0x20, 0x6c, 0x6f, 0x6e, 0x67, 0x20, 0x63, 0x6f, 0x63, 0x6f, 0x61, 0x20,
+        0x66, 0x69, 0x6e, 0x69, 0x73, 0x68, 0x01, 0x01, 0x00, 0x88, 0x27, 0x01,
+        0x9c, 0xc7, 0x01, 0x01, 0x01, 0xf4, 0x89, 0x96, 0xf8, 0xfd, 0x67, 0x01,
+        0x00, 0x80, 0x15, 0x42, 0x01, 0x00, 0x80, 0x1e, 0x42, 0x02, 0xdc, 0x0b,
+        0x00, 0x01, 0x01, 0x01, 0x01, 0x19, 0x80, 0xca, 0xb5, 0xee, 0x01, 0x01,
+        0x00, 0x00, 0x26, 0x42, 0x01, 0x00, 0x00, 0x10, 0x40, 0x01, 0x00, 0x00,
+        0x2c, 0x42, 0x01, 0x00, 0x00, 0xe0, 0x3f, 0x01, 0x00, 0x00, 0x11, 0x42,
+        0x01, 0x00, 0x00, 0x08, 0x41, 0x01, 0x00, 0x00, 0xbb, 0x42, 0x01, 0x00,
+        0x80, 0xae, 0x42, 0x01, 0x00, 0x00, 0x20, 0x3f, 0x01, 0x00, 0x00, 0x90,
+        0x3f, 0x01, 0x48, 0x01, 0x02, 0x01, 0x00, 0x00, 0xf8, 0x40, 0x01, 0x00,
+        0x00, 0x1a, 0x42, 0x01, 0x00, 0x30, 0xf2, 0x44, 0x01, 0x03, 0x00, 0x00,
+        0x14, 0x41, 0x01, 0x02, 0x00, 0x00, 0x30, 0x40, 0x01, 0x01, 0x00, 0x00,
+        0xd0, 0x3f, 0x01, 0x00, 0x00, 0x08, 0x40, 0x01, 0x00, 0x00, 0xf0, 0x3f,
+        0x01, 0x02, 0x01, 0xc0, 0x0c, 0x00, 0x00, 0x00, 0x00,
+    ];
+
+    /// [`canonical_routine_shot`] frozen under version 11.
+    ///
+    /// **Byte-identical to [`GOLDEN_V10_ROUTINE`] apart from the leading version varint, and
+    /// that is correct** — the same relationship [`GOLDEN_V7`] has to [`GOLDEN_V6`] and
+    /// [`GOLDEN_V9`] has to [`GOLDEN_V8`]. Version 11 added fields to `GroupSample`, and
+    /// [`canonical_routine_shot`] pushes no samples at all, so there is no `GroupSample` in
+    /// this file for them to appear in.
+    ///
+    /// That makes this the case where the version varint is the *only* thing separating two
+    /// files, which is precisely why the version check is load-bearing rather than a
+    /// formality.
+    const GOLDEN_V11_ROUTINE: &[u8] = &[
+        0x0b, 0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x03, 0x08, 0x45, 0x73, 0x70,
+        0x72, 0x65, 0x73, 0x73, 0x6f, 0x01, 0x01, 0x00, 0x00, 0x00, 0x90, 0x41,
+        0xef, 0xfd, 0xb6, 0xf5, 0x0d, 0xd2, 0x09, 0x01, 0x82, 0xf4, 0x01, 0x01,
+        0x01, 0xf4, 0x89, 0x96, 0xf8, 0xfd, 0x67, 0x01, 0x00, 0x80, 0x24, 0x42,
+        0x01, 0x00, 0x80, 0x2b, 0x42, 0x00, 0x00,
+    ];
+
     /// The routine metadata block has not moved under version 10.
     ///
     /// The companion to `the_encoding_has_not_moved_under_this_version`, covering the half of
     /// the format that test cannot reach: `canonical_shot` is a manual shot, so
     /// `routine_metadata` is `None` there and every byte of `RoutineExecutionMetadata` is
-    /// absent from [`GOLDEN_V10`].
+    /// absent from [`GOLDEN_V11`].
     ///
     /// If this fails, read the doc comment on that test first — the response is the same, and
     /// it is almost never to paste in new bytes.
@@ -1878,12 +2018,12 @@ mod shot_log_sample_tests {
         let encoded = postcard::to_allocvec(&canonical_routine_shot()).unwrap();
         assert_eq!(
             encoded.as_slice(),
-            GOLDEN_V10_ROUTINE,
+            GOLDEN_V11_ROUTINE,
             "the encoding of RoutineExecutionMetadata changed without \
              SHOT_LOG_FORMAT_VERSION changing"
         );
 
-        let decoded: ShotLog = postcard::from_bytes(GOLDEN_V10_ROUTINE).unwrap();
+        let decoded: ShotLog = postcard::from_bytes(GOLDEN_V11_ROUTINE).unwrap();
         let routine = decoded
             .metadata
             .routine_metadata
@@ -1920,6 +2060,69 @@ mod shot_log_sample_tests {
         if let Ok(decoded) = postcard::from_bytes::<ShotLog>(GOLDEN_V9) {
             assert!(!decoded.version_supported());
         }
+    }
+
+    /// A version 10 file is refused on its version.
+    ///
+    /// Back to the ordinary, dangerous shape after two mild bumps. Version 11 appended to
+    /// `GroupSample`, which is *not* last in the file — the water-tap map follows the group
+    /// map inside every `ShotLogSample` — so a version 10 file read as 11 takes that map's
+    /// length byte as `pump_flow_rate`'s option tag and desynchronises from there. Unlike the
+    /// 9-to-10 case it will not reliably run out of bytes and refuse itself; it can parse into
+    /// a plausible shot with the wrong numbers in it.
+    ///
+    /// A *routine* shot with no samples is the other half: there the two files differ only in
+    /// the leading varint, exactly as the 6/7 and 8/9 pairs did. Both halves come down to the
+    /// version check, which is what this asserts.
+    #[test]
+    fn a_version_10_file_is_refused_by_its_version() {
+        let (version, _rest) = postcard::take_from_bytes::<u32>(GOLDEN_V10).unwrap();
+        assert_eq!(version, 10, "GOLDEN_V10 must stay the version 10 file it was");
+        assert_ne!(
+            version, SHOT_LOG_FORMAT_VERSION,
+            "an old file must be distinguishable from a current one by its first byte"
+        );
+
+        if let Ok(decoded) = postcard::from_bytes::<ShotLog>(GOLDEN_V10) {
+            assert!(!decoded.version_supported());
+        }
+    }
+
+    /// The routine goldens are refused on their versions too, and that is the harder half.
+    ///
+    /// [`canonical_routine_shot`] pushes no samples, so [`GOLDEN_V10_ROUTINE`] and
+    /// [`GOLDEN_V11_ROUTINE`] differ in the leading varint and *nothing else* — version 11
+    /// appended to `GroupSample`, and there is no `GroupSample` in either file. The same is
+    /// true of [`GOLDEN_V9_ROUTINE`] against its successor.
+    ///
+    /// So for a routine shot there is no desynchronisation to catch the mistake and no
+    /// short read to fail on: the version varint is the entire difference, and the version
+    /// check is the entire defence. These goldens exist to say so, and this test is what
+    /// makes them say it rather than merely sit there.
+    #[test]
+    fn the_routine_goldens_are_refused_by_their_versions() {
+        for (golden, expected) in [(GOLDEN_V9_ROUTINE, 9u32), (GOLDEN_V10_ROUTINE, 10)] {
+            let (version, _rest) = postcard::take_from_bytes::<u32>(golden).unwrap();
+            assert_eq!(version, expected, "a routine golden must stay the version it was");
+            assert_ne!(
+                version, SHOT_LOG_FORMAT_VERSION,
+                "an old routine file must be distinguishable from a current one by its version"
+            );
+
+            if let Ok(decoded) = postcard::from_bytes::<ShotLog>(golden) {
+                assert!(!decoded.version_supported());
+            }
+        }
+
+        // The claim above, asserted rather than only described: the version 10 and version 11
+        // routine files are the same bytes apart from that leading varint.
+        assert_eq!(
+            &GOLDEN_V10_ROUTINE[1..],
+            &GOLDEN_V11_ROUTINE[1..],
+            "version 11 added nothing a sample-free routine shot carries, so only the \
+             version varint may differ -- if this fails, one of the two was rebuilt from a \
+             different fixture"
+        );
     }
 
     /// A version 8 file is refused on its version.
@@ -2077,7 +2280,7 @@ mod shot_log_sample_tests {
         let encoded = postcard::to_allocvec(&canonical_shot()).unwrap();
         assert_eq!(
             encoded.as_slice(),
-            GOLDEN_V10,
+            GOLDEN_V11,
             "the encoding of ShotLog changed without SHOT_LOG_FORMAT_VERSION changing -- \
              see this test's doc comment before touching the golden array"
         );
@@ -2085,7 +2288,7 @@ mod shot_log_sample_tests {
         // Decoding the frozen bytes as well as comparing them: the assertion above proves
         // the writer has not moved, this proves the reader still understands what an
         // earlier build wrote.
-        let decoded: ShotLog = postcard::from_bytes(GOLDEN_V10).unwrap();
+        let decoded: ShotLog = postcard::from_bytes(GOLDEN_V11).unwrap();
         assert_eq!(decoded.version, SHOT_LOG_FORMAT_VERSION);
         assert_eq!(decoded.metadata.recorded_at_unix_millis, Some(1_786_429_751_930));
         // The version 10 pair, and both halves: they are adjacent `Option<f32>`s of the same
@@ -2108,6 +2311,14 @@ mod shot_log_sample_tests {
         let target = group.brew_control_target.expect("a version 6 sample has one");
         assert_eq!(target.mode, crate::GroupBrewControlMode::PressureCurve);
         assert_eq!(target.value, 9.25);
+        // The version 11 trio, and all three of them. These are adjacent `Option<f32>`s of
+        // identical shape, so a decoder that read them in the wrong order would produce three
+        // plausible flows and no failure. Three distinct values is what catches that -- and it
+        // is also why the fixture does not write the `Some(0.0)` the firmware currently emits
+        // for the fused pair.
+        assert_eq!(group.pump_flow_rate, Some(1.625));
+        assert_eq!(group.fused_input_flow_rate, Some(2.125));
+        assert_eq!(group.fused_universal_flow_rate, Some(1.875));
     }
 }
 

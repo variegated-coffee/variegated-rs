@@ -1437,6 +1437,18 @@ impl<
             brew_control_target: self.last_brew_target,
             // Set by `update_pump`, which is the only place that knows whether the limit won.
             brew_limit: self.last_brew_limit,
+            // The GS3 wires a tacho, so this is the machine where the model actually reports.
+            // Worth reading against `input_flow_rate` above: they agree at steady state and
+            // part company during a pressure ramp.
+            pump_flow_rate: command::status::pump_flow_rate(
+                self.group.get_pump_rpm(),
+                self.group.get_pressure(),
+            ),
+            // Placeholders until sensor fusion lands. `Some(0.0)` rather than `None` so a
+            // build that computes fusion and currently says zero stays distinguishable from a
+            // build that predates the field. See the version 11 entry in `shot_log.rs`.
+            fused_input_flow_rate: Some(0.0),
+            fused_universal_flow_rate: Some(0.0),
         };
 
         // Calculate current timestamp if we have comms_status

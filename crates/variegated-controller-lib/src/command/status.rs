@@ -74,6 +74,30 @@ pub fn extraction_rate(
     Some(ec * flow)
 }
 
+/// What the pump is delivering, modelled from how fast it is turning and what it is pushing
+/// against.
+///
+/// A gear pump displaces a fixed volume per revolution, and leaks internally at a rate that
+/// grows with the pressure it is working against. Both constants were fitted to this machine:
+/// **0.241 mL per revolution** of displacement, and **0.719 mL/s per bar** of leakage. The rpm
+/// is divided by 60 because the tacho reports revolutions per *minute* and every flow in this
+/// codebase is mL/s.
+///
+/// This is a model, not a measurement -- which is the whole reason it is worth plotting against
+/// the flowmeter's reading rather than instead of it. The two agree at steady state and part
+/// company during a pressure ramp, and where they part is where the model is wrong.
+///
+/// **Clamped at zero because the model is unphysical below it.** Subtracting a leakage term
+/// that depends only on pressure means a pressurised line with a stopped pump computes to
+/// roughly -6.5 mL/s at 9 bar, and a gear pump cannot flow backwards: the check valve is what
+/// the model does not have. Reporting the negative number would put a trace below the axis on
+/// every shot during the pressure hold, describing an event that did not happen.
+pub fn pump_flow_rate(pump_rpm: Option<f32>, pressure: Option<f32>) -> Option<f32> {
+    let rpm = pump_rpm?;
+    let pressure = pressure?;
+    Some((0.241 * rpm / 60.0 - 0.719 * pressure).max(0.0))
+}
+
 /// Project a running routine into the status the interfaces read.
 ///
 /// Both elapsed times are truncated to whole seconds: they are shown on a display and read
@@ -120,6 +144,35 @@ mod tests {
     #[test]
     fn extraction_rate_falls_back_to_the_input_flow() {
         assert_eq!(extraction_rate(Some(2.0), None, Some(4.0)), Some(8.0));
+    }
+
+    /// A machine with no tacho reports no pump flow, whatever the pressure.
+    #[test]
+    fn pump_flow_rate_needs_an_rpm() {
+        assert_eq!(pump_flow_rate(None, Some(6.0)), None);
+    }
+
+    /// The leakage term needs a pressure, so there is no estimate without one.
+    #[test]
+    fn pump_flow_rate_needs_a_pressure() {
+        assert_eq!(pump_flow_rate(Some(1500.0), None), None);
+    }
+
+    /// A normal operating point: 1500 rpm against 6 bar.
+    ///
+    /// 0.241 * 1500/60 = 6.025, less 0.719 * 6 = 4.314, is 1.711.
+    #[test]
+    fn pump_flow_rate_models_a_normal_point() {
+        let flow = pump_flow_rate(Some(1500.0), Some(6.0)).expect("both inputs present");
+        assert!((flow - 1.711).abs() < 1e-4, "got {flow}");
+    }
+
+    /// A pressurised line with the pump stopped clamps to zero rather than flowing backwards.
+    ///
+    /// The unclamped model says -6.471 mL/s here, which is the case the clamp exists for.
+    #[test]
+    fn pump_flow_rate_clamps_a_stopped_pump_to_zero() {
+        assert_eq!(pump_flow_rate(Some(0.0), Some(9.0)), Some(0.0));
     }
 
     /// With nothing received, there is nothing to extrapolate and no age to report.

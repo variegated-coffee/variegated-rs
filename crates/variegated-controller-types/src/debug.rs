@@ -277,7 +277,28 @@ use crate::Status;
 ///   Nothing here is stored, so unlike `0x90` and `0x93` this resets no settings blob: the
 ///   field lives in `GroupBrewControlState`, which is in the *ephemeral* half of the
 ///   configuration and never written to flash.
-pub const DEBUG_PROTOCOL_VERSION: u8 = 0x9A;
+/// - `0x9B` — the pump reports what it is delivering, and the fused estimates get their slot.
+///   [`crate::GroupStatus`] gained `pump_flow_rate`, `fused_input_flow_rate` and
+///   `fused_universal_flow_rate`, all appended.
+///
+///   Mandatory in both directions, and the same *struct* case as `0x90`, `0x91`, `0x93` and
+///   `0x94`: there is no length prefix to resynchronise on, so an older peer reads the first
+///   appended byte as the start of whatever it thought came next. `GroupStatus` sits inside a
+///   map inside `Status`, so the desync consumes the following group's key.
+///
+///   `pump_flow_rate` is the first *derived* quantity on this wire rather than a reading — see
+///   `variegated_controller_lib::command::status::pump_flow_rate` for the model. The other two
+///   are `Some(0.0)` on every machine today and will stay so until sensor fusion lands. They
+///   are here now rather than then because the migration is what a format change costs, not
+///   the number of fields in it — the same argument version 5 of the shot log makes for
+///   batching.
+///
+///   Nothing here is stored, so unlike `0x90` and `0x93` this resets no settings blob. It
+///   coincides with [`crate::shot_log::SHOT_LOG_FORMAT_VERSION`] going to 11 and
+///   `UPLINK_SCHEMA_VERSION` to 3 — three independent version spaces guarding three different
+///   artifacts, the wire, the card and the uplink, that only happen to move together here, as
+///   the `0x94` entry records.
+pub const DEBUG_PROTOCOL_VERSION: u8 = 0x9B;
 
 /// Maximum number of counters or indicators carried in one sample frame.
 ///
