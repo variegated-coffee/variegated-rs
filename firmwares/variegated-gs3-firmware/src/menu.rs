@@ -24,8 +24,16 @@
 //! That is deliberate for this change and not forever: it is what makes the move reviewable
 //! as a move, with no call site edited in the same commit.
 
+// Named rather than a glob. A `pub use ...::tree::*` was what made the lift reviewable as a
+// move -- no call site edited in the same commit -- but it leaves the crate's whole surface
+// reachable as `crate::menu::`, where a firmware-local item of the same name would shadow it
+// silently. Naming them means that collision is a compile error, and it says which half of
+// `crate::menu::` is this machine's and which is borrowed.
 pub use variegated_menu_content::scale_calibration::ScaleCalibration;
-pub use variegated_menu_content::tree::*;
+pub use variegated_menu_content::tree::{
+    brew_target_unit, pending_fetch, EditorState, MenuConfig, MenuContext, MenuData, MenuFetch,
+    MenuId, MenuKind, MenuValue, LIST_FUNCTION_ROUTINES, MENU_VISIBLE_ROWS,
+};
 
 use embassy_time::{Duration, Instant};
 use variegated_controller_lib::command::shot::DoseRefusal;

@@ -360,6 +360,24 @@ routine-parameter resolution, most of them wrong. Splitting them into separate c
 not fix the duplication; it froze it in place. **Extracting the shared code is still
 outstanding**, so do not add to it.
 
+**The menu is done, and it is the worked example.** Both panels now drive one tree, one state
+machine and one view model, in `crates/variegated-menu-content` — which is also where its 65
+tests live, because neither firmware crate can host a test binary. What is left in each
+firmware is an input adapter and a renderer. The shape is worth copying:
+
+- **Per-machine differences are a value, not a cargo feature.** `default-members` holds both
+  firmwares, so a bare `cargo build` compiles them in one invocation and resolver 2 unifies
+  features across it — a `gs3`/`silvia` pair would link one copy with both on into both
+  binaries, and `scripts/build-firmware.sh` passes `-p` so it would not see it.
+- **One builder for one list.** Where two sides both resolve a selection index against the
+  same list, they disagree eventually. The GS3 publishes navigation and both its renderers
+  resolve rows through one function; the Silvia's input task resolves the whole screen and
+  publishes *that*, because its renderer is a separate task.
+- **Timing stays in the firmware, meaning moves to the crate.** A host test binary that links
+  `embassy-time` without a driver fails on `_embassy_time_now`, which is why
+  `variegated-buttons` takes milliseconds as a `u64` and why holds are measured in
+  `buttons.rs` and interpreted in the crate.
+
 ### Testing Strategy
 - Because this is an embedded project, testing is primarily done on hardware
 - Always ensure that the project compiles, but make sure to use the correct target - `thumbv8m.main-none-eabihf`

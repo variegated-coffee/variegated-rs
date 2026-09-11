@@ -1,8 +1,29 @@
-# The Settings menu for the GS3 panel
+# The Settings menu
 
-**Status: §3's tree is built, less one row.** This document began as a suggestion rather than
-a spec, and the reasoning below is why each row is there — worth keeping, because it is also
-the argument for what was left out.
+**Status: built, and no longer the GS3's alone.** Both panels now drive one tree, one state
+machine and one view model, in `crates/variegated-menu-content`. This document began as a
+suggestion rather than a spec, and the reasoning below is why each row is there — worth
+keeping, because it is also the argument for what was left out.
+
+Four things the merge settled, all of which change what is written below:
+
+- **`Auto-tare` is built**, along with `Auto-timer` and `Auto-dose`. Open question 6 answered
+  itself: both controllers read `brew_actions` and call `apply_brew_start_actions`, so the
+  unconditional tare §3.1 describes was already gone.
+- **PID tuning is off both panels.** §5 excluded it from the GS3's four buttons; the same
+  argument retired the Silvia's twelve submenus and forty-eight editors, which is where it
+  was first called unwieldy. Tuning is the web UI's, as §4 always said.
+- **`Free brew` is a row on `Root`**, on both machines. It is not a setting — it starts the
+  pump — so it sits beside `Routines` rather than in Settings.
+- **The rows are shared, not gated.** Only `Display` and `Screen X`/`Screen Y` are GS3-only,
+  and both are the TFT's own. Schedules, Bluetooth, Standby, the brew targets and Steam temp
+  are on both, because the commands behind them go through one shared `command/` module and
+  the Silvia already runs a scheduler and pairs a Bluetooth scale.
+
+The Silvia keeps its own chrome: a `<-` row rather than a back button, five rows rather than
+four, clamping rather than wrapping, and its two soft buttons as the way in — one landing on
+`Routines`, the other on `Root`. That is `MenuProfile`, which generalises the
+`ParameterListChrome` both firmwares used to declare by hand.
 
 The omission is **`Auto-tare`**: the one row in the tree with no `MachineCommand` at all, and
 §3.1 shows it needs a controller fix before it would mean anything, since `start_brewing`
