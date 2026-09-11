@@ -1229,6 +1229,10 @@ impl ButtonEventHandler {
                     Some(WifiRequest::new(self.menu_context.improv, Instant::now()));
                 self.menu_context.wifi_pending = true;
             }
+            // The panel's free-brew state is already what it draws while the pump is under the
+            // knob; the menu having closed is what reveals it. Nothing else to do here -- the
+            // controller is not told anything until the user dials a target.
+            MenuEffect::OpenExternal(screen) => defmt::info!("Menu: handing over to {}", screen),
             MenuEffect::Refused(refusal) => defmt::info!("Menu: refused, {}", refusal),
         }
     }

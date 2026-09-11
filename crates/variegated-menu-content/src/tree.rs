@@ -283,6 +283,15 @@ pub enum MenuItemKind {
     ScheduleRecurrence,
     /// Toggles whether a schedule fires. Acts in place, like a Bluetooth row.
     ScheduleEnabled,
+    /// Hands off to the free-brew screen, which is not a menu node on either machine.
+    ///
+    /// The pump under the knob, with a target the panel dials directly. The model behind it --
+    /// `variegated_machine_menu::free_brew` -- is already shared between both panels; what was
+    /// not shared was the way in. The GS3 had none at all, and the Silvia reached it through a
+    /// `Manual Brew` row in its own Settings list.
+    ///
+    /// In Settings would be the wrong place for it. This is not a setting: it starts the pump.
+    StartFreeBrew,
     /// Leaves the current menu; at the root that closes it.
     Exit,
 }
@@ -339,9 +348,14 @@ pub struct MenuItem {
 /// Routines first: it is what the menu gets opened for. Settings is the thing you visit when
 /// something has changed, and on a panel that shows one row at a time on the character LCD,
 /// the order *is* the number of presses.
-/// Four rows against [`MENU_VISIBLE_ROWS`], so the root still fits without scrolling.
+///
+/// `Free brew` sits second, beside `Routines`, because the two are the same kind of thing:
+/// make coffee now. It is labelled in nine characters rather than fifteen -- the row *is*
+/// "start free brew", and `MenuItemKind::StartFreeBrew` says so -- because the twelve-column
+/// budget is the character LCD's and it is not negotiable.
 const ROOT_ITEMS: &[MenuItem] = &[
     MenuItem { label: "Routines", kind: MenuItemKind::OpenRoutines },
+    MenuItem { label: "Free brew", kind: MenuItemKind::StartFreeBrew },
     MenuItem { label: "Schedules", kind: MenuItemKind::OpenSchedules },
     MenuItem { label: "Settings", kind: MenuItemKind::OpenSettings },
     MenuItem { label: "Exit menu", kind: MenuItemKind::Exit },
@@ -1299,6 +1313,14 @@ pub fn value(row: &MenuRow, ctx: &MenuContext) -> Option<MenuValue> {
             | MenuItemKind::ScheduleRecurrence
             | MenuItemKind::ScheduleEnabled
             | MenuItemKind::Exit => None,
+            // Nothing to show on a machine that is on -- it is a door, not a setting, and the
+            // screen behind it shows the target it dials. On a machine that is *off* it says
+            // so, because activating it there is refused: a row that looks pressable and does
+            // nothing is the worst thing a panel can offer, and the `Run` row two menus away
+            // answers the same question the same way.
+            MenuItemKind::StartFreeBrew => {
+                (ctx.mode != MachineMode::On).then_some(MenuValue::Text(UNAVAILABLE))
+            }
         },
         MenuRow::Parameter { param, value, .. } => {
             Some(MenuValue::Number { value: *value, unit: param.unit })
@@ -1518,10 +1540,30 @@ pub enum MenuActivation {
     /// Close the menu, then run this routine. In that order, and the order is the point:
     /// see the note on the variant's only caller.
     RunRoutine(RoutineIndex),
+    /// Close the menu and hand the panel to a screen the menu does not own.
+    ///
+    /// The menu is a full-screen takeover on both machines, so the screen it hands to is not a
+    /// deeper level -- it is what the panel shows instead. Which is also why this is not an
+    /// [`Self::Enter`]: there is nothing to come back to with Back, and the screen leaves by
+    /// its own rules.
+    OpenExternal(ExternalScreen),
     /// Leave this menu.
     Pop,
     /// Refused. The menu stays exactly where it is.
     Refuse,
+}
+
+/// A screen the menu can reach but does not run.
+///
+/// Each firmware owns these: they are live machine control rather than navigation, and what
+/// they draw has nothing to do with rows. The menu's part is knowing they exist and how to
+/// get to one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum ExternalScreen {
+    /// The pump under the knob, with a target dialled on the panel. `FreeBrewState` is the
+    /// model behind it and is already shared between both machines.
+    FreeBrew,
 }
 
 /// Which of the five data-point switches a row flips.
@@ -1693,6 +1735,11 @@ pub fn activate(row: &MenuRow, ctx: &MenuContext) -> MenuActivation {
             MenuItemKind::ScheduleTime
             | MenuItemKind::ScheduleRecurrence
             | MenuItemKind::ScheduleEnabled => MenuActivation::Refuse,
+            // Refused while the machine is off, for the `Run` row's reason: this starts the
+            // pump, and closing the menu to reach a screen that cannot do anything is worse
+            // than staying put and saying so.
+            MenuItemKind::StartFreeBrew if ctx.mode != MachineMode::On => MenuActivation::Refuse,
+            MenuItemKind::StartFreeBrew => MenuActivation::OpenExternal(ExternalScreen::FreeBrew),
             MenuItemKind::Exit => MenuActivation::Pop,
         },
 

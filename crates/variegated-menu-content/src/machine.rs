@@ -30,8 +30,8 @@ use variegated_machine_menu::{ParameterValues, ScheduleChange};
 use crate::profile::{EditorAction, MenuProfile};
 use crate::rows::{geometry_for, resolve, rows, RowRef};
 use crate::tree::{
-    activate, activate_hold, confirm_editor, DataPointSwitch, EditorState, Menu, MenuActivation,
-    MenuContext, MenuData, MenuId, MenuItemKind, MenuKind, MenuRow,
+    activate, activate_hold, confirm_editor, DataPointSwitch, EditorState, ExternalScreen, Menu,
+    MenuActivation, MenuContext, MenuData, MenuId, MenuItemKind, MenuKind, MenuRow,
 };
 
 /// What a control meant, in the menu's own vocabulary.
@@ -127,6 +127,8 @@ pub enum MenuEffect {
     /// A provisioning command went out. The host arms its own timeout, because the value
     /// column reads "..." until `Status` catches up and that needs a clock.
     WifiWindowRequested,
+    /// Show a screen the menu does not own. Arrives after [`Self::Closed`].
+    OpenExternal(ExternalScreen),
     /// Nothing happened, and why.
     Refused(Refusal),
 }
@@ -429,6 +431,11 @@ impl MenuMachine {
                     data.routine.and_then(|routine| self.values.to_runtime(routine))
                 };
                 self.close().sending(MachineCommand::RunRoutine(index, parameters))
+            }
+            // Closes first, for `RunRoutine`'s reason: the menu is a full-screen takeover, and
+            // what it hands to is what the panel shows instead rather than a deeper level.
+            MenuActivation::OpenExternal(screen) => {
+                self.close().with(MenuEffect::OpenExternal(screen))
             }
             MenuActivation::Pop => self.pop(),
             MenuActivation::Refuse => MenuOutcome::refused(Refusal::RowUnavailable),
