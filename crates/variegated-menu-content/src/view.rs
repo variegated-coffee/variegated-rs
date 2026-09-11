@@ -88,6 +88,7 @@ impl<'a> MenuRowView<'a> {
 
 /// What an open editor is showing.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum EditorView {
     /// A number being dialled, and what it is measured in.
     Number {
@@ -203,6 +204,115 @@ impl<'a> MenuScreen<'a> {
     ///
     /// Delegates rather than precomputing, so all three panels feed the same arithmetic the
     /// same geometry and only the track height differs.
+    pub fn thumb(&self, track_px: u32) -> Option<(u32, u32)> {
+        self.nav.thumb(self.geometry, track_px)
+    }
+
+    /// Copy the screen out of the data it borrows, so it can cross a channel.
+    ///
+    /// For a machine whose renderer runs in a *different task* from the one that owns the
+    /// menu. The alternative is to hand the renderer the fetched lists and let it resolve its
+    /// own screen -- which is two builders for one list, and two chances to disagree about its
+    /// length. This way the renderer has nothing to compute from, so it cannot.
+    ///
+    /// `ssid` is passed for [`MenuMachine::screen`]'s reason: it is borrowed from `Status`
+    /// rather than copied into the projection.
+    pub fn to_owned(&self, ctx: &MenuContext, ssid: &str) -> OwnedMenuScreen {
+        let mut rows = heapless::Vec::new();
+        for row in self.rows.iter() {
+            let mut label = heapless::String::new();
+            // Truncates rather than failing: a label too long for the buffer is a drawing
+            // problem, and the width assert already holds every *fixed* label to twelve.
+            // What reaches here longer is a routine name or a Bluetooth name, both of which
+            // the panel would truncate anyway.
+            let _ = label.push_str(row.label(ctx));
+            let _ = rows.push(OwnedMenuRowView {
+                label,
+                value: row.value(ctx),
+                info: row.info(ctx, ssid),
+                selected: row.selected,
+                is_back: row.is_back(),
+            });
+        }
+
+        let mut title = heapless::String::new();
+        let _ = title.push_str(self.title);
+
+        OwnedMenuScreen {
+            id: self.id,
+            kind: self.kind,
+            title,
+            rows,
+            selected: self.selected,
+            empty: self.empty,
+            position: self.position,
+            nav: self.nav,
+            geometry: self.geometry,
+            editor: self.editor,
+        }
+    }
+}
+
+/// The longest label any row can carry.
+///
+/// A routine name and a Bluetooth name are both 24; a fixed menu label is held to 12 by the
+/// compile-time assert in `tree`. Thirty-two leaves room without being a second budget anyone
+/// has to remember.
+pub const ROW_LABEL_LEN: usize = 32;
+
+/// The longest title, which is a routine's own name on a parameter screen.
+pub const TITLE_LEN: usize = ROW_LABEL_LEN;
+
+/// [`MenuRowView`], owning its text.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct OwnedMenuRowView {
+    /// The left column, already resolved.
+    pub label: heapless::String<ROW_LABEL_LEN>,
+    /// The right column. **Still a number and a unit** -- copying the screen does not mean
+    /// rendering it, and the panel that receives this still picks its own `UnitStyle`.
+    pub value: Option<MenuValue>,
+    /// A value too wide for a value column.
+    pub info: Option<heapless::String<INFO_TEXT_LEN>>,
+    /// Whether the selection is on this row.
+    pub selected: bool,
+    /// The back row, whose glyph is the receiving panel's own.
+    pub is_back: bool,
+}
+
+/// [`MenuScreen`], owning its text, for a renderer on the far side of a channel.
+#[derive(Debug, Clone, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub struct OwnedMenuScreen {
+    /// Which screen this is.
+    pub id: MenuId,
+    /// Whether it is a list or one of the two editors.
+    pub kind: MenuKind,
+    /// Its heading.
+    pub title: heapless::String<TITLE_LEN>,
+    /// The rows on screen, in draw order.
+    pub rows: heapless::Vec<OwnedMenuRowView, MAX_VISIBLE_ROWS>,
+    /// Which entry of [`Self::rows`] is selected.
+    pub selected: Option<usize>,
+    /// What an empty list should say instead of nothing.
+    pub empty: Option<&'static str>,
+    /// One-based position and total.
+    pub position: Option<(usize, usize)>,
+    /// Where the selection sits, for the shared scrollbar arithmetic.
+    pub nav: ListNav,
+    /// The list it sits in, for the same.
+    pub geometry: ListGeometry,
+    /// The editor, when [`Self::kind`] is not a list.
+    pub editor: Option<EditorView>,
+}
+
+impl OwnedMenuScreen {
+    /// The selected row, for a panel that draws only one.
+    pub fn selected_row(&self) -> Option<&OwnedMenuRowView> {
+        self.rows.get(self.selected?)
+    }
+
+    /// The scrollbar thumb for a track this many pixels tall.
     pub fn thumb(&self, track_px: u32) -> Option<(u32, u32)> {
         self.nav.thumb(self.geometry, track_px)
     }

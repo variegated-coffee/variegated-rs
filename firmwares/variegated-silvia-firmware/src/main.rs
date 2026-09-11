@@ -3,7 +3,6 @@
 
 mod rotary;
 mod display;
-mod list_menu;
 
 extern crate alloc;
 
@@ -1659,6 +1658,7 @@ async fn main_task(spawner: Spawner) -> ! {
         status_channel.subscriber().unwrap(),
         configuration_channel.subscriber().unwrap(),
         input_command_channel.receiver(),
+        schedule_store_ref,
     );
 
     info!("Creating display task");

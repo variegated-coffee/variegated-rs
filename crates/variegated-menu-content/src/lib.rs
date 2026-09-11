@@ -58,7 +58,9 @@ pub use machine::{
 pub use profile::{EditorAction, Machine, MenuProfile};
 pub use rows::{geometry_for, resolve, RowRef, RowSet, MAX_MENU_ROWS};
 pub use scale_calibration::ScaleCalibration;
-pub use view::{EditorView, MenuRowView, MenuScreen, MAX_VISIBLE_ROWS};
+pub use view::{
+    EditorView, MenuRowView, MenuScreen, OwnedMenuRowView, OwnedMenuScreen, MAX_VISIBLE_ROWS,
+};
 pub use tree::{
     EditorState, Menu, MenuActivation, MenuConfig, MenuContext, MenuData, MenuFetch, MenuId,
     MenuItem, MenuItemKind, MenuKind, MenuRow, MenuValue, WifiInfo, MENU_MAX_DEPTH,

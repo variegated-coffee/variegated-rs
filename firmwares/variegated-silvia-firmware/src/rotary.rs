@@ -9,31 +9,37 @@ use embassy_sync::channel::Sender;
 use embassy_time::Timer;
 use embedded_hal::digital::InputPin;
 use embedded_hal_async::digital::Wait;
-use variegated_controller_types::{BoilerControlMode, BoilerControlTargetValuesUpdate, Configuration, InputCommand, MachineCommand, MachineMode, RoutineIndex, Status};
+use variegated_controller_types::{
+    Configuration, InputCommand, MachineCommand, MachineDefinition, MachineMode, RoutineIndex,
+    Status,
+};
 use crate::{RoutineRepository, StatusSubscriber, ConfigurationSubscriber};
-use crate::list_menu::{ListMenuType, ListMenuItem, MenuItemId};
 use variegated_machine_menu::{
-    boiler_temperature_adjustable, parameter_bounds, parameter_geometry, parameter_row,
-    FreeBrewMeasurements, FreeBrewState, ParameterListChrome, ParameterRow, ParameterValues,
+    apply_schedule_change, parameter_adjustable, routine_rows, schedule_rows,
+    FreeBrewMeasurements, FreeBrewState, ParameterValues, RoutineRows, ScheduleChange,
+    ScheduleRows,
 };
-use variegated_menu::{Adjustable, ListGeometry, ListNav};
-use alloc::string::ToString;
-use alloc::vec::Vec;
-use alloc::boxed::Box;
+use variegated_menu_content::machine::{MenuEffect, MenuIntent, MenuMachine};
+use variegated_menu_content::scale_calibration::{scale_calibration, scale_timer_supported};
+use variegated_menu_content::tree::{
+    EditorState, ExternalScreen, MenuConfig, MenuContext, MenuData, MenuFetch, MenuId,
+    ScaleCalibration,
+};
+use variegated_menu_content::{MenuProfile, OwnedMenuScreen};
 use variegated_controller_types::SingleGroupControllerGroups::SingleGroup;
-use variegated_controller_lib::routine::{ParameterUnit, Routine, RoutineRepository as RoutineRepositoryTrait};
-use variegated_controller_lib::single_boiler_state::{
-    DEFAULT_STEAM_TARGET_TEMPERATURE, MAX_BREW_TEMPERATURE, MAX_STEAM_TEMPERATURE,
-};
-use alloc::string::String;
+use variegated_controller_lib::routine::{Routine, RoutineRepository as RoutineRepositoryTrait};
+use variegated_controller_lib::schedule::ScheduleStore as ScheduleStoreTrait;
 
-#[derive(Debug, Format, Copy, Clone, PartialEq)]
-pub(crate) enum ConfigEditType {
-    BoilerTemperature,
-    /// Boiler index 1 — the virtual steam boiler, i.e. what the one element holds while the
-    /// machine is in steam mode.
-    SteamTemperature,
-}
+// `ConfigEditType` was here: a second enumeration of the two editable temperatures, beside the
+// one in the tree. `MenuId::EditBrewTemperature` and `EditSteamTemperature` are the whole of
+// it now, and `confirm_editor` is what turns either into a command.
+//
+// That command is now `SetBoilerControlTargetValues` rather than `SetBoilerControlTarget` with
+// a mode alongside. The mode was sent to clear a stored `Off` on the virtual steam boiler, and
+// `single_boiler_state::steam_boiler_state_or_default` already repairs exactly that at load --
+// so the only machine the difference reaches is one with legacy flash that has not rebooted
+// since the repair landed, and the GS3's rule holds instead: a temperature editor must not
+// also switch a boiler on.
 
 #[derive(Debug, Format, Default, Copy, Clone, PartialEq)]
 pub(crate) enum IdleSubState {
@@ -61,38 +67,24 @@ impl IdleSubState {
     }
 }
 
-#[derive(Debug, Format, Default, Copy, Clone, PartialEq)]
-pub(crate) enum ScaleSettingsSubState {
-    #[default]
-    NoneSelected,
-    BackSelected,
-    TareSelected,
-    CalibrateZeroSelected,
-    Calibrate100gSelected,
-}
+// `ScaleSettingsSubState` was here: five states and two hand-written rotate functions, for a
+// list of four rows. It is `MenuId::Scale` now -- an ordinary submenu, navigated by the same
+// `ListNav` as every other list, and carrying the three auto-scale toggles the GS3 has as well
+// as the three actions this panel had.
+//
+// It was the last of the "three implementations that agree nowhere" family: a per-type back
+// constructor, a one-deep boxed parent, and this.
 
-impl ScaleSettingsSubState {
-    pub fn rotate_clockwise(&self) -> ScaleSettingsSubState {
-        match self {
-            ScaleSettingsSubState::NoneSelected => ScaleSettingsSubState::BackSelected,
-            ScaleSettingsSubState::TareSelected => ScaleSettingsSubState::BackSelected,
-            ScaleSettingsSubState::CalibrateZeroSelected => ScaleSettingsSubState::TareSelected,
-            ScaleSettingsSubState::Calibrate100gSelected => ScaleSettingsSubState::CalibrateZeroSelected,
-            ScaleSettingsSubState::BackSelected => ScaleSettingsSubState::BackSelected,
-        }
-    }
-
-    pub fn rotate_counterclockwise(&self) -> ScaleSettingsSubState {
-        match self {
-            ScaleSettingsSubState::NoneSelected => ScaleSettingsSubState::TareSelected,
-            ScaleSettingsSubState::TareSelected => ScaleSettingsSubState::CalibrateZeroSelected,
-            ScaleSettingsSubState::CalibrateZeroSelected => ScaleSettingsSubState::Calibrate100gSelected,
-            ScaleSettingsSubState::Calibrate100gSelected => ScaleSettingsSubState::TareSelected,
-            ScaleSettingsSubState::BackSelected => ScaleSettingsSubState::TareSelected,
-        }
-    }
-}
-
+/// What the panel is showing.
+///
+/// **Six of these used to be menus.** `ListMenu`, `RoutineParameters`,
+/// `ParameterManipulation`, `ConfigValueEdit`, `ScaleSettings` and the two settings readouts
+/// were each their own state, with their own navigation, their own idea of what "back" meant
+/// and their own renderer. They are now one [`MenuMachine`], which is the same one the GS3
+/// drives and is host-tested in `variegated-menu-content`.
+///
+/// What is left here is what genuinely is not a menu: the idle screen, the pump under the
+/// knob, and a routine running.
 #[derive(Debug, Clone)]
 pub(crate) enum UIState {
     Idle(IdleSubState),
@@ -109,48 +101,18 @@ pub(crate) enum UIState {
     #[allow(dead_code)]
     DispensingWater,
     RoutineExecution,
-    /// The fourth field is the cached item list, populated by `enter_list_menu`. Activation
-    /// resolves the selected row through it -- see the note on [`ListMenuItem::id`] -- and the
-    /// renderer reads it instead of re-fetching every frame.
+    /// The menu, **already resolved for drawing**.
     ///
-    /// `None` only where a menu is entered from a synchronous context that has no repository
-    /// to fetch from: `ListMenuType::get_back_state`. Those destinations are `Settings` and
-    /// `PidConfig`, whose rows resolve positionally, so the fallback is correct there.
-    ListMenu(
-        ListMenuType,
-        ListNav,
-        Option<Box<(ListMenuType, ListNav)>>,
-        Option<Vec<ListMenuItem>>,
-    ),
-    SettingsInformation,
-    SettingsDebugInfo,
-    /// The Improv provisioning window: opened on entry, closed on exit.
+    /// Not the [`MenuMachine`]: that stays on the input task, which is the only thing that
+    /// may decide what a row index means. The renderer runs in a different task and would
+    /// otherwise need the fetched lists to resolve its own screen -- two builders for one
+    /// list, and two chances to disagree about its length. Handing over the finished window
+    /// means it has nothing to compute from, so it cannot compute a different answer.
     ///
-    /// Carries no state of its own. What it renders comes from `Status.comms_status.improv`,
-    /// which the comms processor reports once a second, so the screen tracks the radio rather
-    /// than tracking what this processor last asked for.
-    WifiProvisioning,
-    ScaleSettings(ScaleSettingsSubState),
-    RoutineParameters(RoutineIndex, RoutineParameterEditState),
-    ParameterManipulation {
-        edit_state: RoutineParameterEditState,
-        routine_index: RoutineIndex,
-        /// Position in `routine.parameters()`, **not** `RoutineParameter::index`.
-        ///
-        /// The same thing [`variegated_machine_menu::ParameterValues`] is indexed by. The two
-        /// are not interchangeable: a routine's parameter indices are not required to be
-        /// contiguous or to start at zero.
-        position: usize,
-        current_value: f32,
-        param_name: String,
-        param_unit: Option<ParameterUnit>,
-    },
-    ConfigValueEdit {
-        config_type: ConfigEditType,
-        current_value: f32,
-        previous_menu_type: ListMenuType,
-        previous_menu_state: ListNav,
-    },
+    /// Values are still [`variegated_menu_content::tree::MenuValue`]s rather than text: the
+    /// copy is about crossing a channel, not about rendering, and the panel still picks its
+    /// own `UnitStyle`.
+    Menu(OwnedMenuScreen),
 }
 
 impl Default for UIState {
@@ -159,72 +121,14 @@ impl Default for UIState {
     }
 }
 
-/// This panel's parameter-screen chrome: a `<-` row, five rows visible, no wrapping.
-///
-/// A rotary encoder has no dedicated back control, so the row has to exist here; the GS3 has
-/// button 4 and a permanent hint row, and spends its four rows on routines instead.
-pub(crate) const PARAMETER_CHROME: ParameterListChrome = ParameterListChrome {
-    back_row: true,
-    visible_rows: crate::list_menu::VISIBLE_ROWS,
-    wrap: false,
-};
-
-/// Where a routine's parameter screen is, and what has been dialled into it.
-///
-/// The row layout and the value store are both [`variegated_machine_menu`]'s, shared with the
-/// GS3 and host-tested there. What stays here is what is this panel's: the chrome above, and
-/// the routine name, which is cached so the renderer does not re-lock the repository for it.
-#[derive(Debug, Clone)]
-pub(crate) struct RoutineParameterEditState {
-    pub nav: ListNav,
-    pub values: ParameterValues,
-    pub routine_name: String,
-}
-
-impl RoutineParameterEditState {
-    /// Seed the screen: defaults, except that a parameter linked to the dose takes whatever
-    /// dose has been captured for the next shot.
-    ///
-    /// `pending_dose` is `Status.pending_shot_annotations.dose_weight()`. This board has no
-    /// way to *capture* a dose of its own -- nothing here emits `TagDoseFromScale`, and the
-    /// encoder has a single falling edge and no hold gesture to hang one on -- so in practice
-    /// the value arrives from the web. Seeding from it anyway is what makes that capture
-    /// reach the routine.
-    pub fn new(routine: &Routine, pending_dose: Option<f32>) -> Self {
-        let mut values = ParameterValues::from_defaults(routine);
-
-        if let Some(dose) = pending_dose {
-            for (position, parameter) in routine.parameters().iter().enumerate() {
-                // Positional, because `ParameterValues` is -- not `RoutineParameter::index`.
-                if parameter.linked_attribute.as_ref()
-                    == Some(&variegated_controller_types::ShotAnnotationKey::DoseWeight)
-                {
-                    values.set(position, dose);
-                }
-            }
-        }
-
-        Self {
-            nav: ListNav::new(), // Starts on the back row
-            values,
-            routine_name: routine.name().to_string(),
-        }
-    }
-
-    /// Back, then one row per parameter, then Execute. One index space, same as the list menu.
-    ///
-    /// `param_count` is passed in rather than read off `values`, because the renderer draws
-    /// `routine.parameters()` and a row count taken from anywhere else is a second source of
-    /// truth for the same number -- which is the class of bug this whole change removes.
-    pub fn geometry(&self, param_count: usize) -> ListGeometry {
-        parameter_geometry(param_count, PARAMETER_CHROME)
-    }
-
-    /// What a row is.
-    pub fn row_kind(&self, row: usize, param_count: usize) -> ParameterRow {
-        parameter_row(row, param_count, PARAMETER_CHROME)
-    }
-}
+// `PARAMETER_CHROME` and `RoutineParameterEditState` were here. The chrome is now
+// `MenuProfile::SILVIA` -- derived from the panel rather than restated beside it, which is
+// what stops the parameter screen and the rest of the menu from disagreeing about how you
+// leave a list on the same machine. The edit state is the `MenuMachine`'s: its stack knows
+// which routine is open, and its `ParameterValues` is the same one it always was.
+//
+// Dose seeding moved to `apply_pending_dose` below, which also resets an editor already open
+// on that parameter -- last change wins, and a capture is the later change.
 
 #[derive(Debug, Default, Clone)]
 pub(crate) struct UIStatus {
@@ -234,71 +138,16 @@ pub(crate) struct UIStatus {
     pub(crate) free_brew: FreeBrewState,
 }
 
-// Menu item activation handler
-/// Enter a list menu with its items already fetched.
-///
-/// **Populating the cache is half the routine-selection fix.** `get_menu_item_id` maps a row
-/// number to an id from static tables and returns `None` unconditionally for
-/// `ListMenuType::Routines`, because a `RoutineIndex` cannot be recovered from a position. The
-/// cached `ListMenuItem` carries one, so activation can resolve through it.
-///
-/// It also spares the renderer a `get_items` call per frame -- it runs on a 1 us delay and was
-/// taking the routine repository mutex and re-allocating a `Vec<String>` every time round.
-/// `status` is what decides which routines are runnable. It has been in `get_items`'s
-/// signature all along and was ignored, which is why an unrunnable routine has always looked
-/// exactly like a runnable one here.
-///
-/// `None` where the menu being entered contains no routines -- the PID screens -- rather
-/// than manufacturing a `Status` to satisfy the type. Nothing in those menus can be gated.
-async fn enter_list_menu(
-    menu_type: ListMenuType,
-    routine_repository: &RoutineRepository,
-    parent: Option<Box<(ListMenuType, ListNav)>>,
-    status: Option<&Status>,
-) -> UIState {
-    let items = menu_type.get_items(Some(routine_repository), status).await;
-    UIState::ListMenu(menu_type, ListNav::new(), parent, Some(items))
-}
-
-/// `pending_dose` seeds a dose-linked parameter; see [`RoutineParameterEditState::new`].
-pub async fn handle_menu_item_activation(
-    item_id: MenuItemId,
-    routine_repository: &RoutineRepository,
-    pending_dose: Option<f32>,
-) -> Option<UIState> {
-    info!("Menu item activated: {:?}", item_id);
-    let new_state = match item_id {
-        MenuItemId::Routine(index) => {
-            // Load routine definition and transition to parameter view
-            let mut repo = routine_repository.lock().await;
-            if let Some(routine) = repo.get_routine(index).await {
-                let edit_state = RoutineParameterEditState::new(routine, pending_dose);
-                Some(UIState::RoutineParameters(index as RoutineIndex, edit_state))
-            } else {
-                // Handle missing routine gracefully
-                None
-            }
-        }
-        MenuItemId::SettingsInformation => Some(UIState::SettingsInformation),
-        MenuItemId::SettingsDebugInfo => Some(UIState::SettingsDebugInfo),
-        MenuItemId::SettingsScaleSettings => Some(UIState::ScaleSettings(ScaleSettingsSubState::default())),
-        MenuItemId::SettingsManualBrew => Some(UIState::ManualBrew),
-        MenuItemId::SettingsWifiProvisioning => {
-            // Handled at the call site, which has the command sender this function does not:
-            // entering the screen has to *open* the window, not merely display it. Same shape
-            // as `SettingsBoilerTemperature` below.
-            None
-        },
-        MenuItemId::SettingsBoilerTemperature | MenuItemId::SettingsSteamTemperature => {
-            // This is now handled inline in the match statement to have access to configuration
-            None
-        },
-    };
-    
-    info!("New state set");
-    
-    new_state
-}
+// `enter_list_menu` and `handle_menu_item_activation` used to live here: one built a screen
+// with its items pre-fetched, the other turned a `MenuItemId` into the next `UIState`. Both
+// are `variegated-menu-content`'s now -- `MenuMachine::handle` decides, and `pump_menu_fetches`
+// below is what fetches, once per screen rather than per frame.
+//
+// The routine-selection brick went with them. `get_menu_item_id` returned `None`
+// unconditionally for `Routines`, because a `RoutineIndex` cannot be recovered from a row
+// number, and the `else` beside it exited `task`'s loop -- which `main.rs` joins, so the
+// encoder stayed dead until the next power cycle. In the shared tree a routine row carries its
+// index, `resolve` hands it over, and there is no positional table to fall through.
 
 /// One thing for the controller to act on.
 ///
@@ -341,6 +190,44 @@ pub(crate) struct RotaryController<'a, C, const N: usize> where
     previous_brewing_state: bool,
     current_status: Status,
     current_configuration: Option<Configuration>,
+    /// Where the user is in the menu.
+    ///
+    /// **The only copy**, and it never leaves this task. What the renderer gets is the
+    /// resolved screen on [`UIState::Menu`]; see the note there.
+    menu: MenuMachine,
+    /// Where the schedule rows come from, and where a time or an enable goes back to.
+    ///
+    /// `UpdateScheduleItem` replaces the stored item wholesale, so committing an edit needs
+    /// the schedule's day set, date, `once` flag and actions -- which only the store has.
+    schedule_store: &'static crate::ScheduleStoreMutex,
+    /// This machine's shape, for the capability answers the menu cannot work out itself.
+    ///
+    /// Latched from the same static the display task reads, and only while a menu is open:
+    /// taking that lock on every loop iteration would put it in the input path for nothing.
+    machine_definition: Option<&'static MachineDefinition>,
+    /// The routine list backing `MenuId::Routines`, once fetched.
+    ///
+    /// Fetched when that menu opens and dropped when it closes, rather than rebuilt per
+    /// iteration: the repository is RAM-cached after its first load, but the ESP transceiver
+    /// holds its lock for the length of a chunked routine read, and stalling the input loop
+    /// behind that would make the knob unresponsive.
+    menu_routines: Option<RoutineRows>,
+    /// The routine a parameter screen is open on, and which one it is.
+    ///
+    /// Doubly optional for the GS3's reason: the outer says whether the fetch happened, the
+    /// inner is its result. A routine deleted over HTTP while its screen was open must still
+    /// count as fetched, or the fetch is asked for again on every iteration forever.
+    menu_routine: Option<(RoutineIndex, Option<Routine>)>,
+    /// Every stored schedule, for `MenuId::Schedules` and the menus below it.
+    ///
+    /// `None` before the first fetch; an *empty* list is a different and legitimate answer.
+    menu_schedules: Option<ScheduleRows>,
+    /// A schedule rewrite asked for and not yet resolved.
+    ///
+    /// Deferred rather than sent on the spot, because building the command needs the stored
+    /// item and the press path is synchronous -- the store's lock must not be taken in the
+    /// event handler, for the reason the routine repository's is not.
+    pending_schedule_change: Option<(u32, ScheduleChange)>,
 }
 
 impl<'a, C, const N: usize> RotaryController<'a, C, N>
@@ -356,6 +243,7 @@ where
         status_receiver: StatusSubscriber,
         configuration_receiver: ConfigurationSubscriber,
         input_receiver: embassy_sync::channel::Receiver<'a, SyncSendRawMutex, InputCommand, 4>,
+        schedule_store: &'static crate::ScheduleStoreMutex,
     ) -> Self {
         let status = UIStatus::default();
 
@@ -374,7 +262,334 @@ where
             previous_brewing_state: false,
             current_status: Status::default(),
             current_configuration: None,
+            menu: MenuMachine::closed(),
+            schedule_store,
+            machine_definition: None,
+            menu_routines: None,
+            menu_routine: None,
+            menu_schedules: None,
+            pending_schedule_change: None,
         }
+    }
+
+    /// This panel, for the shared tree.
+    ///
+    /// A `const` rather than a feature: both espresso firmwares are in `default-members`, so a
+    /// bare `cargo build` compiles them in one cargo invocation and resolver 2 would unify a
+    /// per-machine feature across both binaries.
+    const PANEL: MenuProfile = MenuProfile::SILVIA;
+
+    /// Whether a menu is open.
+    fn menu_open(&self) -> bool {
+        self.menu.is_open()
+    }
+
+    /// Open the menu at `root`, fetch what it needs, and show it.
+    async fn open_menu(&mut self, root: MenuId) {
+        self.menu.handle_open(root);
+        self.refresh_menu().await;
+    }
+
+    /// Fetch whatever the open menu is missing, then resolve it for the renderer.
+    ///
+    /// Called after every change to where the user is, rather than on a timer: a fetch is only
+    /// ever owed immediately after a screen opens, and asking on every loop iteration would
+    /// take the repository lock in the input path forever.
+    async fn refresh_menu(&mut self) {
+        self.pump_menu_fetches().await;
+        self.publish_menu_screen();
+    }
+
+    /// Resolve the open screen and put it where the renderer will find it.
+    ///
+    /// This is the one place the tree is read for drawing. Resolving here rather than in the
+    /// display task is what makes the single-builder rule structural: that task holds no
+    /// fetched list, so it cannot compute a row count at all, let alone a different one.
+    fn publish_menu_screen(&mut self) {
+        if !self.menu.is_open() {
+            return;
+        }
+
+        let Self { menu, menu_routines, menu_routine, menu_schedules, .. } = self;
+        let routine_ref = menu_routine.as_ref().and_then(|(_, r)| r.as_ref());
+        let data = Self::menu_data(
+            menu.values(),
+            menu_routines.as_ref(),
+            routine_ref,
+            menu_schedules.as_ref(),
+            self.current_configuration.as_ref(),
+            &self.current_status,
+            self.machine_definition,
+        );
+        let ctx = Self::menu_context(&self.current_status, self.current_configuration.as_ref());
+        let ssid = MenuContext::wifi_ssid(&self.current_status);
+
+        if let Some(screen) = menu.screen(&data, &Self::PANEL) {
+            self.status.state = UIState::Menu(screen.to_owned(&ctx, ssid));
+        }
+    }
+
+    /// Fetch whatever the open menu is missing.
+    async fn pump_menu_fetches(&mut self) {
+        if !self.menu.is_open() {
+            // Nothing open: drop what was fetched for it. A `Routine` clone is not small, and
+            // the schedule list goes too, so one added from the web while the menu was shut is
+            // picked up on the next entry rather than never.
+            self.menu_routines = None;
+            self.menu_routine = None;
+            self.menu_schedules = None;
+            return;
+        }
+
+        if self.machine_definition.is_none() {
+            self.machine_definition = *crate::MACHINE_DEFINITION_REF.lock().await;
+        }
+
+        if let Some(fetch) = variegated_menu_content::tree::pending_fetch(
+            self.menu.top(),
+            self.menu_routines.is_some(),
+            self.menu_routine.as_ref().map(|(index, _)| *index),
+        ) {
+            match fetch {
+                MenuFetch::Routines => {
+                    let mut repo = self.routine_repository.lock().await;
+                    let status = &self.current_status;
+                    let definition = self.machine_definition;
+                    self.menu_routines = Some(routine_rows(
+                        repo.iterate_routines_with_indices().await,
+                        variegated_menu_content::tree::LIST_FUNCTION_ROUTINES,
+                        |routine| {
+                            definition.is_none_or(|definition| {
+                                variegated_controller_lib::routine_prerequisites::prerequisites_satisfied(
+                                    &routine.prerequisites,
+                                    definition,
+                                    &status.peripheral_status,
+                                )
+                            })
+                        },
+                    ));
+                }
+                MenuFetch::Routine(index) => {
+                    let mut repo = self.routine_repository.lock().await;
+                    let routine = repo.get_routine(index).await.cloned();
+                    drop(repo);
+                    if let Some(routine) = routine.as_ref() {
+                        self.menu.seed_values(ParameterValues::from_defaults(routine));
+                        self.apply_pending_dose(routine);
+                    }
+                    self.menu_routine = Some((index, routine));
+                }
+            }
+        }
+
+        // The schedule list is published rather than fetched per side on the GS3, because two
+        // sides fetching a sparse-indexed list is two chances to disagree about its length.
+        // Here there is only one side, so it is simply fetched -- but for the same reason it
+        // is fetched *once* and held, rather than rebuilt per frame.
+        let wants_schedules = matches!(
+            self.menu.top(),
+            Some(MenuId::Schedules) | Some(MenuId::ScheduleItem(_)) | Some(MenuId::EditScheduleTime(_))
+        );
+        if wants_schedules && self.menu_schedules.is_none() {
+            let mut store = self.schedule_store.lock().await;
+            // With indices: the storage index is what `UpdateScheduleItem` names, and it is
+            // sparse -- `add_schedule` fills holes left by `remove_schedule` -- so a row's
+            // position in the list is not the index it is stored under.
+            self.menu_schedules =
+                Some(schedule_rows(store.iterate_schedules_with_indices().await));
+        }
+    }
+
+    /// Write the pending dose into every parameter linked to it.
+    ///
+    /// Positional, because `ParameterValues` is: the position in `routine.parameters()`, not
+    /// `RoutineParameter::index`.
+    fn apply_pending_dose(&mut self, routine: &Routine) {
+        let Some(dose) = self.current_status.pending_shot_annotations.dose_weight() else {
+            return;
+        };
+
+        for (position, parameter) in routine.parameters().iter().enumerate() {
+            if parameter.linked_attribute.as_ref()
+                == Some(&variegated_controller_types::ShotAnnotationKey::DoseWeight)
+            {
+                self.menu.set_parameter(
+                    position,
+                    dose,
+                    EditorState::Number(parameter_adjustable(parameter, dose)),
+                );
+            }
+        }
+    }
+
+    /// What the menu knows, out of what has been fetched.
+    ///
+    /// An associated function taking its inputs rather than a method, because both callers
+    /// need it while holding `&mut self.menu` -- and splitting the struct's fields by hand at
+    /// each call is also a statement about the seam: everything here is *fetched*, and what
+    /// the machine holds is *where the user is*.
+    #[allow(clippy::too_many_arguments)]
+    fn menu_data<'d>(
+        values: ParameterValues,
+        routines: Option<&'d RoutineRows>,
+        routine: Option<&'d Routine>,
+        schedules: Option<&'d ScheduleRows>,
+        configuration: Option<&'d Configuration>,
+        status: &'d Status,
+        definition: Option<&'static MachineDefinition>,
+    ) -> MenuData<'d> {
+        let peripherals = &status.peripheral_status;
+        MenuData {
+            routines,
+            routine,
+            values,
+            // Live, not latched with the routine: a scale can drop while the parameter screen
+            // is open, and the Run row has to grey when it does.
+            routine_runnable: routine.is_none_or(|r| {
+                definition.is_none_or(|definition| {
+                    variegated_controller_lib::routine_prerequisites::prerequisites_satisfied(
+                        &r.prerequisites,
+                        definition,
+                        peripherals,
+                    )
+                })
+            }),
+            // `None` definition reads as `Unsupported`, which hides the two calibration rows
+            // rather than offering them and taking them away -- the GS3 makes the same choice
+            // for the same reason, and it is the answer that cannot move a cursor.
+            scale_calibration: definition.map_or(ScaleCalibration::Unsupported, |definition| {
+                scale_calibration(definition, peripherals)
+            }),
+            scale_present: definition.is_some_and(|definition| {
+                variegated_controller_lib::routine_prerequisites::capability_available(
+                    variegated_controller_types::SensorCapability::Weight,
+                    definition,
+                    peripherals,
+                )
+            }),
+            scale_timer: definition.is_some_and(scale_timer_supported),
+            bluetooth: configuration.map(|c| &c.bluetooth_peripherals),
+            schedules,
+            brew_target_unit: variegated_menu_content::tree::brew_target_unit(
+                &Self::menu_config(configuration),
+            ),
+        }
+    }
+
+    /// What the menu reads out of `Configuration`.
+    fn menu_config(configuration: Option<&Configuration>) -> MenuConfig {
+        configuration.map(MenuConfig::from_configuration).unwrap_or_default()
+    }
+
+    /// The projection of `Status` the menu reads.
+    ///
+    /// The two panel-local settings are `Default`: the trim and the data-point ranking are the
+    /// GS3's TFT, and `visible_on` keeps their rows off this machine entirely.
+    fn menu_context(status: &Status, configuration: Option<&Configuration>) -> MenuContext {
+        MenuContext::from_status(
+            status,
+            false,
+            Self::menu_config(configuration),
+            Default::default(),
+            Default::default(),
+            Default::default(),
+        )
+    }
+
+    /// Hand one intent to the menu and carry out what it asks for.
+    async fn drive_menu(&mut self, intent: MenuIntent) {
+        let outcome = {
+            let Self { menu, menu_routines, menu_routine, menu_schedules, .. } = self;
+            let routine_ref = menu_routine.as_ref().and_then(|(_, r)| r.as_ref());
+            let data = Self::menu_data(
+                menu.values(),
+                menu_routines.as_ref(),
+                routine_ref,
+                menu_schedules.as_ref(),
+                self.current_configuration.as_ref(),
+                &self.current_status,
+                self.machine_definition,
+            );
+            let ctx = Self::menu_context(&self.current_status, self.current_configuration.as_ref());
+            menu.handle(intent, &data, &ctx, &Self::PANEL)
+        };
+
+        for effect in outcome.effects.iter() {
+            self.apply_menu_effect(*effect).await;
+        }
+        if let Some(command) = outcome.command {
+            // A routine started from the menu gets the screen that shows it running, rather
+            // than dropping the user back on idle with a machine that has started pumping.
+            // The effects above have already closed the menu, which is what makes this the
+            // state it lands on.
+            if matches!(command, MachineCommand::RunRoutine(..)) {
+                self.status.state = UIState::RoutineExecution;
+            }
+            self.command_sender.send(command).await;
+        }
+        self.resolve_pending_schedule_change().await;
+        self.refresh_menu().await;
+    }
+
+    /// Do the thing the menu named but cannot do itself.
+    async fn apply_menu_effect(&mut self, effect: MenuEffect) {
+        match effect {
+            MenuEffect::Closed => {
+                self.status.state = UIState::Idle(IdleSubState::NoMenuItemSelected);
+                self.menu_routines = None;
+                self.menu_routine = None;
+                self.menu_schedules = None;
+            }
+            MenuEffect::DroppedRoutine => self.menu_routine = None,
+            MenuEffect::UpdateSchedule { index, change } => {
+                self.pending_schedule_change = Some((index, change));
+            }
+            // The pump under the knob. `Closed` has already put the state back to idle, so
+            // this is what actually selects the screen.
+            MenuEffect::OpenExternal(ExternalScreen::FreeBrew) => {
+                self.status.state = UIState::ManualBrew;
+            }
+            // This panel has no trim to persist and no data-point ranking to apply -- both are
+            // the GS3's TFT, and `visible_on` keeps those rows off this machine entirely.
+            MenuEffect::Persist(setting) => {
+                warn!("Menu: this panel has no setting to persist ({:?})", setting)
+            }
+            // Nothing to arm: the row's own value column reads the radio, which the comms
+            // processor reports once a second.
+            MenuEffect::WifiWindowRequested => info!("Menu: provisioning window requested"),
+            MenuEffect::Refused(refusal) => info!("Menu: refused, {:?}", refusal),
+        }
+    }
+
+    /// Turn a deferred schedule edit into the command that rewrites the stored item.
+    ///
+    /// Resolved here rather than where it was asked for, because `UpdateScheduleItem` replaces
+    /// the item wholesale and building it needs the stored one -- behind an async lock the
+    /// press path must not take.
+    async fn resolve_pending_schedule_change(&mut self) {
+        let Some((index, change)) = self.pending_schedule_change.take() else { return };
+
+        let stored = {
+            let mut store = self.schedule_store.lock().await;
+            // Against the store rather than a cached row, so a schedule whose days or actions
+            // were changed from the web a moment ago is not silently rewritten back to what
+            // this panel last saw.
+            store
+                .iterate_schedules_with_indices()
+                .await
+                .find(|(stored_index, _)| *stored_index as u32 == index)
+                .map(|(_, item)| item.clone())
+        };
+        let Some(stored) = stored else {
+            warn!("Menu: schedule {} is gone; the edit is dropped", index);
+            return;
+        };
+
+        self.command_sender
+            .send(MachineCommand::UpdateScheduleItem(index, apply_schedule_change(&stored, change)))
+            .await;
+        // Re-read on the next entry: the command goes to the controller, which owns the store.
+        self.menu_schedules = None;
     }
 
 
@@ -456,25 +671,26 @@ where
             match event {
                 RotaryEvent::Rotation(direction) => {
                     // Rotary encoder was turned
+                // One mapping for the whole menu, at the top, rather than a `match direction`
+                // inside every screen. That is what takes the RP2350 HAL out of the UI logic
+                // -- `Direction` is `embassy_rp`'s -- and it is also what makes the polarity
+                // uniform: clockwise is "next" everywhere in the menu now, where the old code
+                // had lists going one way and editors the other.
+                if self.menu_open() {
+                    let intent = match direction {
+                        Direction::Clockwise => MenuIntent::Next,
+                        Direction::CounterClockwise => MenuIntent::Previous,
+                    };
+                    self.drive_menu(intent).await;
+                    self.ui_status_sender.send(self.status.clone()).await;
+                    continue;
+                }
+
                 match &mut self.status.state {
                     UIState::Idle(substate) => {
                         *substate = match direction {
                             Direction::Clockwise => substate.rotate_counterclockwise(),
                             Direction::CounterClockwise => substate.rotate_clockwise(),
-                        };
-                    }
-                    UIState::ListMenu(menu_type, nav, _, _) => {
-                        let item_count = menu_type.get_item_count(Some(self.routine_repository)).await;
-                        let geo = menu_type.geometry(item_count);
-                        match direction {
-                            Direction::Clockwise => nav.up(geo),
-                            Direction::CounterClockwise => nav.down(geo),
-                        }
-                    }
-                    UIState::ScaleSettings(substate) => {
-                        *substate = match direction {
-                            Direction::Clockwise => substate.rotate_clockwise(),
-                            Direction::CounterClockwise => substate.rotate_counterclockwise(),
                         };
                     }
                     UIState::ManualBrew => {
@@ -492,60 +708,6 @@ where
                             MachineCommand::SetGroupBrewControlTarget(SingleGroup.as_index(), mode, values)
                         ).await;
                     }
-                    UIState::RoutineParameters(routine_index, edit_state) => {
-                        // Navigate through parameter list (same logic as ListMenu)
-                        let mut repo = self.routine_repository.lock().await;
-                        if let Some(routine) = repo.get_routine(*routine_index).await {
-                            let geo = edit_state.geometry(routine.parameters().len());
-                            match direction {
-                                Direction::Clockwise => edit_state.nav.up(geo),
-                                Direction::CounterClockwise => edit_state.nav.down(geo),
-                            }
-                        }
-                    }
-                    UIState::ParameterManipulation { current_value, param_unit, .. } => {
-                        // The range now comes from the parameter's unit rather than being
-                        // `(0.0, f32::INFINITY, 0.5)` for everything. `RoutineParameter` still
-                        // carries no min, max or step -- and must not gain any, its postcard
-                        // encoding being positional and unversioned -- so the table lives in
-                        // `variegated-machine-menu` and is keyed on the unit.
-                        //
-                        // A parameter with no declared unit is still unbounded, but its step
-                        // is a choice of that table's rather than the old constant -- see
-                        // `parameter_bounds`.
-                        let (min, max, step) = parameter_bounds(*param_unit);
-                        let mut a = Adjustable::new(*current_value, min, max, step);
-                        match direction {
-                            Direction::CounterClockwise => a.increase(),
-                            Direction::Clockwise => a.decrease(),
-                        }
-                        *current_value = a.value();
-                    }
-                    UIState::ConfigValueEdit { config_type, current_value, .. } => {
-
-                        // The temperatures stop where the controller's interlock would cut
-                        // heating anyway; a target above it can only produce an element that
-                        // runs to the limit and shuts off.
-                        //
-                        // Both editors now go through the shared table. The hand-rolled
-                        // `Adjustable::new(value, -100.0, f32::INFINITY, step)` that sat beside
-                        // them was the PID components', and it is gone with them -- along with
-                        // the `-100` floor that had once applied to *every* quantity edited
-                        // here, brew setpoints included.
-                        let mut a = match config_type {
-                            ConfigEditType::BoilerTemperature => {
-                                boiler_temperature_adjustable(*current_value, MAX_BREW_TEMPERATURE)
-                            }
-                            ConfigEditType::SteamTemperature => {
-                                boiler_temperature_adjustable(*current_value, MAX_STEAM_TEMPERATURE)
-                            }
-                        };
-                        match direction {
-                            Direction::CounterClockwise => a.increase(),
-                            Direction::Clockwise => a.decrease(),
-                        }
-                        *current_value = a.value();
-                    }
                     _ => {}
                 }
 
@@ -553,14 +715,27 @@ where
                 }
                 RotaryEvent::Press => {
                     // Button was pressed
+                //
+                // The menu is one state now, and one press means one thing in it. Everything
+                // below is the screens that are not menus.
+                if self.menu_open() {
+                    self.drive_menu(MenuIntent::Activate).await;
+                    self.ui_status_sender.send(self.status.clone()).await;
+                    continue;
+                }
+
                 match &self.status.state {
                     UIState::Idle(substate) => {
                         match substate {
+                            // The two soft buttons are this panel's way in. `Routines` lands
+                            // one press deep, keeping its old reach; the other used to say
+                            // `Settings` and now says `Menu`, because behind it is the whole
+                            // shared tree rather than one list.
                             IdleSubState::RoutineMenuSelected => {
-                                self.status.state = enter_list_menu(ListMenuType::Routines, self.routine_repository, None, Some(&self.current_status)).await;
+                                self.open_menu(MenuId::Routines).await;
                             }
                             IdleSubState::SettingsMenuSelected => {
-                                self.status.state = enter_list_menu(ListMenuType::Settings, self.routine_repository, None, Some(&self.current_status)).await;
+                                self.open_menu(MenuId::Root).await;
                             }
                             // Nothing selected, and the machine is not on: the press turns
                             // it on.
@@ -589,147 +764,6 @@ where
                             _ => {}
                         }
                     }
-                    UIState::ListMenu(menu_type, nav, parent_state, cached_items) => {
-                        let menu_type = *menu_type;
-                        let selected_row = nav.selected();
-
-                        // Prefer the cached item's own id, falling back to the positional table.
-                        //
-                        // `get_menu_item_id` returns `None` **unconditionally** for
-                        // `ListMenuType::Routines`, because a `RoutineIndex` cannot be recovered
-                        // from a row number -- and the cached `ListMenuItem` carries one. This is
-                        // the fix `ListMenuItem::id`'s doc comment describes and that nobody
-                        // connected; it is what makes `handle_menu_item_activation`'s
-                        // `MenuItemId::Routine` arm reachable at all.
-                        let resolved = menu_type.item_index(selected_row).and_then(|item_index| {
-                            cached_items
-                                .as_ref()
-                                .and_then(|items| items.get(item_index))
-                                .map(|item| item.id)
-                                .or_else(|| menu_type.get_menu_item_id(item_index))
-                        });
-
-                        // Whether the selected row can be acted on at all. Only routines can
-                        // answer `false` -- see `ListMenuItem::runnable`. Read from the same
-                        // cached item the renderer drew the "!" from, so what a press does and
-                        // what the screen said agree by construction rather than by both
-                        // recomputing it.
-                        let selected_runnable = menu_type
-                            .item_index(selected_row)
-                            .and_then(|item_index| {
-                                cached_items
-                                    .as_ref()
-                                    .and_then(|items| items.get(item_index))
-                                    .map(|item| item.runnable)
-                            })
-                            .unwrap_or(true);
-
-                        // Row space throughout: `item_index` returns `None` for the back row and
-                        // `Some(i)` for an item, which is the same mapping the renderer uses.
-                        if menu_type.item_index(selected_row).is_none() {
-                            // Use stored parent state if available, otherwise use default back state
-                            if let Some(parent) = parent_state {
-                                let (parent_menu_type, parent_menu_state) = *parent.clone();
-                                self.status.state = UIState::ListMenu(parent_menu_type, parent_menu_state, None, None);
-                            } else {
-                                self.status.state = menu_type.get_back_state();
-                            }
-                        } else if !selected_runnable {
-                            // The machine cannot sense something this routine needs. Refused
-                            // at the list rather than at the Execute row inside the parameter
-                            // screen, so a user is not walked into a screen they cannot leave
-                            // by running anything.
-                            warn!("Routine refused: its prerequisites are not met");
-                        } else if let Some(menu_item_id) = resolved {
-
-                            // Handle menu item activation
-                            match menu_item_id {
-                                MenuItemId::SettingsWifiProvisioning => {
-                                    // Five minutes, matching the dual boiler's button hold.
-                                    // The controller refuses this outright while the machine is
-                                    // busy; the screen then shows "Not open" and the user finds
-                                    // out by reading it rather than by being told twice.
-                                    self.command_sender.send(
-                                        MachineCommand::OpenWifiProvisioningWindow {
-                                            duration_ms: 300_000,
-                                        }
-                                    ).await;
-                                    self.status.state = UIState::WifiProvisioning;
-                                },
-                                MenuItemId::SettingsBoilerTemperature => {
-                                    // Get current boiler temperature from configuration
-                                    let current_temp = if let Some(ref config) = self.current_configuration {
-                                        config.get_boiler_configuration(0)
-                                            .map(|bc| {
-                                                bc.control_state.values.target_temperature
-                                            })
-                                            .unwrap_or(110.0)
-                                    } else {
-                                        110.0 // Default
-                                    };
-                                    
-                                    self.status.state = UIState::ConfigValueEdit {
-                                        config_type: ConfigEditType::BoilerTemperature,
-                                        current_value: current_temp,
-                                        previous_menu_type: menu_type,
-                                        previous_menu_state: *nav,
-                                    };
-                                },
-                                MenuItemId::SettingsSteamTemperature => {
-                                    // Boiler 1 is the virtual steam boiler: the same element
-                                    // under a second control state, selected while the
-                                    // machine is in steam mode.
-                                    let current_temp = self.current_configuration
-                                        .as_ref()
-                                        .and_then(|config| config.get_boiler_configuration(1))
-                                        .map(|bc| bc.control_state.values.target_temperature)
-                                        .unwrap_or(DEFAULT_STEAM_TARGET_TEMPERATURE);
-
-                                    self.status.state = UIState::ConfigValueEdit {
-                                        config_type: ConfigEditType::SteamTemperature,
-                                        current_value: current_temp,
-                                        previous_menu_type: menu_type,
-                                        previous_menu_state: *nav,
-                                    };
-                                },
-                                _ => {
-                                    if let Some(new_state) = handle_menu_item_activation(
-                                        menu_item_id,
-                                        self.routine_repository,
-                                        self.current_status.pending_shot_annotations.dose_weight(),
-                                    ).await {
-                                        self.status.state = new_state;
-                                    }
-                                }
-                            }
-                        } else {
-                            // Deliberately not a `return`. This is inside `task`'s loop, and
-                            // returning from here is what made selecting a routine kill the
-                            // encoder until the next power cycle -- `main.rs` joins these futures,
-                            // so a completed one is an input task that never runs again. With the
-                            // item cache unpopulated, `get_menu_item_id` returned `None`
-                            // unconditionally for `Routines`, so that path was reached every
-                            // single time.
-                            warn!("Menu: row {} resolved to no item; ignoring", selected_row);
-                        }
-                    }
-                    UIState::ScaleSettings(substate) => {
-                        match substate {
-                            ScaleSettingsSubState::TareSelected => {
-                                self.command_sender.send(MachineCommand::TareGroupScale(SingleGroup.as_index())).await;
-                            }
-                            ScaleSettingsSubState::CalibrateZeroSelected => {
-                                self.command_sender.send(MachineCommand::ZeroCalibrateGroupScale(SingleGroup.as_index())).await;
-                            }
-                            ScaleSettingsSubState::Calibrate100gSelected => {
-                                self.command_sender.send(MachineCommand::CalibrateGroupScale100g(SingleGroup.as_index())).await;
-                            }
-                            ScaleSettingsSubState::BackSelected | ScaleSettingsSubState::NoneSelected => {
-                                // Go back to Settings menu
-                                self.status.state = enter_list_menu(ListMenuType::Settings, self.routine_repository, None, Some(&self.current_status)).await;
-                            }
-                        }
-                    }
                     UIState::ManualBrew => {
                         // Sync the targets to the measurements before switching, so the
                         // incoming PID starts with ~0 error. Half of bumpless transfer; the
@@ -749,119 +783,10 @@ where
                             MachineCommand::SetGroupBrewControlTarget(SingleGroup.as_index(), mode, values)
                         ).await;
                     }
-                    UIState::SettingsInformation | UIState::SettingsDebugInfo => {
-                        // Go back to settings menu
-                        self.status.state = enter_list_menu(ListMenuType::Settings, self.routine_repository, None, Some(&self.current_status)).await;
-                    }
-                    UIState::WifiProvisioning => {
-                        // Closed explicitly rather than left to expire. Leaving the screen is
-                        // the clearest statement a user can make that they are done, and five
-                        // more minutes of connectable advertising shares one antenna with
-                        // Wi-Fi and with the live link to the scale.
-                        self.command_sender.send(MachineCommand::CloseWifiProvisioningWindow).await;
-                        self.status.state = enter_list_menu(ListMenuType::Settings, self.routine_repository, None, Some(&self.current_status)).await;
-                    }
                     UIState::RoutineExecution => {
                         // Cancel the currently running routine
                         self.command_sender.send(MachineCommand::CancelRoutine).await;
                         self.status.state = UIState::Idle(IdleSubState::NoMenuItemSelected);
-                    }
-                    UIState::RoutineParameters(routine_index, edit_state) => {
-                        let routine_index = *routine_index;
-                        let mut repo = self.routine_repository.lock().await;
-                        if let Some(routine) = repo.get_routine(routine_index).await {
-                            let params = routine.parameters();
-                            match edit_state.row_kind(edit_state.nav.selected(), params.len()) {
-                                ParameterRow::Back => {
-                                    // Back button selected - return to routine menu
-                                    self.status.state = enter_list_menu(ListMenuType::Routines, self.routine_repository, None, Some(&self.current_status)).await;
-                                }
-                                ParameterRow::Execute => {
-                                    // Execute button selected - run routine with current parameters.
-                                    // `to_runtime` re-keys the positional values by
-                                    // `RoutineParameter::index` and returns `None` for a routine
-                                    // with no parameters, which is what this sent before.
-                                    let runtime_params = edit_state.values.to_runtime(routine);
-                                    self.command_sender.send(MachineCommand::RunRoutine(routine_index, runtime_params)).await;
-                                    self.status.state = UIState::RoutineExecution;
-                                }
-                                ParameterRow::Parameter(position) => {
-                                    // Parameter selected - enter manipulation mode
-                                    if let Some(param) = params.get(position) {
-                                        let current_value = edit_state
-                                            .values
-                                            .get(position)
-                                            .unwrap_or(param.default);
-                                        self.status.state = UIState::ParameterManipulation {
-                                            edit_state: edit_state.clone(),
-                                            routine_index,
-                                            position,
-                                            current_value,
-                                            param_name: param.name.clone(),
-                                            param_unit: param.unit,
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    UIState::ParameterManipulation { edit_state, routine_index, position, current_value, .. } => {
-                        // Return to parameter list with updated value.
-                        //
-                        // The write cannot fail and cannot be dropped. `ParameterValues` is a
-                        // fixed positional array, and `position` came from the row layout over
-                        // the same routine, so it is in range by construction. The map-keyed
-                        // version this replaced could refuse the write on a routine with more
-                        // than eight parameters, and its only recourse was to log and discard
-                        // an edit the operator had just made.
-                        let routine_index = *routine_index;
-                        let mut preserved_edit_state = edit_state.clone();
-                        preserved_edit_state.values.set(*position, *current_value);
-
-                        self.status.state = UIState::RoutineParameters(routine_index, preserved_edit_state);
-                    }
-                    UIState::ConfigValueEdit { config_type, current_value, previous_menu_type, previous_menu_state, .. } => {
-                        // Send command to update configuration and return to previous menu
-                        let config_type = *config_type;
-                        let current_value = *current_value;
-                        
-                        // Send appropriate command based on config type
-                        match config_type {
-                            ConfigEditType::BoilerTemperature => {
-                                self.command_sender.send(
-                                    MachineCommand::SetBoilerControlTarget(
-                                        0, // Boiler index 0 for single boiler
-                                        BoilerControlMode::Temperature,
-                                        Some(BoilerControlTargetValuesUpdate {
-                                            temperature: Some(current_value),
-                                            pressure: None
-                                        })
-                                    )
-                                ).await;
-                            },
-                            ConfigEditType::SteamTemperature => {
-                                // Sends `Temperature` alongside the value, which is what
-                                // clears a stored `Off` for good rather than relying on the
-                                // substitution at load.
-                                self.command_sender.send(
-                                    MachineCommand::SetBoilerControlTarget(
-                                        1, // The virtual steam boiler
-                                        BoilerControlMode::Temperature,
-                                        Some(BoilerControlTargetValuesUpdate {
-                                            temperature: Some(current_value),
-                                            pressure: None
-                                        })
-                                    )
-                                ).await;
-                            },
-                        }
-                        
-                        // Return to previous menu, on the row it was left on -- so not
-                        // `enter_list_menu`, which starts a fresh menu at the top.
-                        let previous_menu_type = *previous_menu_type;
-                        let previous_nav = *previous_menu_state;
-                        let items = previous_menu_type.get_items(Some(self.routine_repository), None).await;
-                        self.status.state = UIState::ListMenu(previous_menu_type, previous_nav, None, Some(items));
                     }
                     _ => {
                         self.status.state = UIState::Idle(IdleSubState::NoMenuItemSelected);

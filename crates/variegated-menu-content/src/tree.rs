@@ -42,7 +42,7 @@ use variegated_machine_menu::{
 use variegated_menu::{Adjustable, ListGeometry, MenuStack};
 
 use crate::profile::MenuProfile;
-use crate::scale_calibration::ScaleCalibration;
+pub use crate::scale_calibration::ScaleCalibration;
 
 /// How deep the menu stack can go.
 ///
@@ -1141,6 +1141,7 @@ const GROUP: variegated_controller_types::GroupIndex = 0;
 /// a value and no room for a unit at all. Each renderer formats this with the `UnitStyle` it
 /// can actually draw.
 #[derive(Debug, Clone, Copy, PartialEq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum MenuValue {
     /// A fixed word.
     Text(&'static str),

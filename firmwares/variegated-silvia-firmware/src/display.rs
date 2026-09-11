@@ -1,6 +1,5 @@
 use alloc::{format, vec::Vec};
 use alloc::string::ToString;
-use core::cmp::PartialEq;
 use display_interface_spi::SPIInterface;
 use embassy_embedded_hal::shared_bus::asynch::spi::SpiDevice;
 use embassy_rp::gpio::{Level, Output};
@@ -22,20 +21,21 @@ use embedded_graphics::mono_font::ascii::{FONT_10X20, FONT_6X10, FONT_7X13};
 use embedded_graphics::text::{Alignment, TextStyleBuilder};
 use embedded_graphics::text::renderer::CharacterStyle;
 use oled_async::{displays, prelude::*, Builder};
-use variegated_controller_types::{BoilerControlMode, DutyCycleType, GroupBrewControlMode, MachineMode, Status, Output as ControllerOutput, PumpOutput, RoutineIndex, PeripheralType};
+use variegated_controller_types::{BoilerControlMode, DutyCycleType, GroupBrewControlMode, MachineMode, Status, Output as ControllerOutput, PumpOutput};
 use variegated_controller_types::Output::PidOutput;
 use variegated_controller_types::SingleGroupControllerGroups::SingleGroup;
 use variegated_controller_lib::single_boiler_state;
 use variegated_controller_lib::routine::{RoutineExitCondition, StateCondition, ParameterValue, ParameterUnit, RoutineRepository as RoutineRepositoryTrait};
-use crate::rotary::RoutineParameterEditState;
-use variegated_machine_menu::{format_value, unit_suffix, ParameterRow, UnitStyle};
+use variegated_machine_menu::{unit_suffix, UnitStyle};
+use variegated_menu_content::tree::MenuValue;
+use variegated_menu_content::view::EditorView;
+use variegated_menu_content::OwnedMenuScreen;
 use variegated_instrumentation::async_task_loop;
 
 // `GROUP_SCALE_PERIPHERAL_ID` rather than either make's id: the indicator says whether the
 // group's scale is connected, and which scale that is is a build-time choice.
-use crate::{DisplayPeripherals, RoutineRepository, StatusSubscriber, GROUP_SCALE_PERIPHERAL_ID};
-use crate::rotary::{IdleSubState, ScaleSettingsSubState, UIState, UIStatus, ConfigEditType};
-use crate::list_menu::{ListMenuItem, ListMenuType};
+use crate::{DisplayPeripherals, RoutineRepository, StatusSubscriber};
+use crate::rotary::{IdleSubState, UIState, UIStatus};
 use variegated_menu::{ListGeometry, ListNav};
 
 pub type DisplayBus = Mutex<NoopRawMutex, Spi<'static, crate::DisplayPeripheralsSpi, embassy_rp::spi::Async>>;
@@ -206,35 +206,14 @@ impl DisplayController {
             UIState::Idle(substate) => {
                 self.render_idle_state(substate).await;
             }
-            UIState::ListMenu(menu_type, nav, _, cached_items) => {
-                self.render_list_menu(menu_type, nav, cached_items.as_deref()).await;
-            }
-            UIState::SettingsInformation => {
-                self.render_settings_information().await;
-            }
-            UIState::SettingsDebugInfo => {
-                self.render_old().await;
-            }
-            UIState::WifiProvisioning => {
-                self.render_wifi_provisioning();
-            }
-            UIState::ScaleSettings(substate) => {
-                self.render_scale_settings(substate).await;
-            }
+            // One arm for every screen the menu has, because the menu is what knows which
+            // screen that is. It used to be six.
+            UIState::Menu(screen) => self.render_menu(&screen),
             UIState::RoutineExecution => {
                 self.render_routine_execution().await;
             }
             UIState::ManualBrew => {
                 self.render_manual_brew().await;
-            }
-            UIState::RoutineParameters(routine_index, edit_state) => {
-                self.render_routine_parameters(routine_index, &edit_state).await;
-            }
-            UIState::ParameterManipulation { param_name, current_value, param_unit, .. } => {
-                self.render_parameter_manipulation(&param_name, current_value, param_unit).await;
-            }
-            UIState::ConfigValueEdit { config_type, current_value, .. } => {
-                self.render_config_value_edit(&config_type, current_value).await;
             }
             _ => {
                 self.render_old().await;
@@ -242,14 +221,18 @@ impl DisplayController {
         }
     }
 
-    async fn render_list_menu(
-        &mut self,
-        menu_type: ListMenuType,
-        nav: ListNav,
-        cached_items: Option<&[ListMenuItem]>,
-    ) {
-        // Render title from menu type
-        Text::with_text_style(menu_type.get_title(), Point::new(64, 0), self.text_style_medium_small, 
+    /// Draw the menu, from a screen that arrived already resolved.
+    ///
+    /// **This task fetches nothing and resolves nothing.** The input task owns the
+    /// `MenuMachine` and hands over the finished window, which is what makes "one builder for
+    /// one list" structural rather than a rule two tasks have to keep: there is no list here to
+    /// count, so there is no second count to disagree with.
+    ///
+    /// What is still this panel's is what it can draw -- the `<-` glyph, the `!` marker, and
+    /// which `UnitStyle` its font has the characters for.
+    fn render_menu(&mut self, screen: &OwnedMenuScreen) {
+        // Render title from the screen
+        Text::with_text_style(&screen.title, Point::new(64, 0), self.text_style_medium_small,
             TextStyleBuilder::new()
                 .alignment(Alignment::Center)
                 .baseline(Baseline::Top)
@@ -266,27 +249,38 @@ impl DisplayController {
             .draw(&mut self.display)
             .unwrap();
 
-        // Prefer the cache. This loop runs on a 1 us delay, and the fetch takes the routine
-        // repository mutex and re-allocates a `Vec<String>` every time round -- once per frame,
-        // for a list that only changes when the menu is entered.
-        let fetched;
-        let items: &[ListMenuItem] = match cached_items {
-            Some(items) => items,
-            None => {
-                fetched = menu_type.get_items(Some(self.routine_repository), Some(&self.status)).await;
-                &fetched
+        // An editor has no rows: the title names the quantity and the value is the screen.
+        match screen.editor {
+            Some(EditorView::Number { value, unit }) => {
+                return self.render_editor_value(
+                    &MenuValue::Number { value, unit }.text(UnitStyle::Compact),
+                    unit_suffix(unit, UnitStyle::Unicode),
+                );
             }
-        };
+            Some(EditorView::Time(time)) => {
+                return self.render_editor_value(time.text().as_str(), "");
+            }
+            None => {}
+        }
 
-        // One index space: the back row is a row like any other, so it scrolls with the list
-        // rather than sitting permanently in the header while the selection index counted it
-        // anyway. `item_index` is what maps a row back to an item.
-        let geo = menu_type.geometry(items.len());
+        // A list with nothing in it -- a machine with no routines, or nothing paired. Two
+        // blank rows under a heading do not say whether the list is empty or still loading.
+        if let Some(empty) = screen.empty {
+            self.text_style_medium_small.set_text_color(Some(BinaryColor::On));
+            Text::with_text_style(empty, Point::new(2, 12), self.text_style_medium_small,
+                TextStyleBuilder::new()
+                    .alignment(Alignment::Left)
+                    .baseline(Baseline::Top)
+                    .build())
+                .draw(&mut self.display)
+                .unwrap();
+            return;
+        }
 
-        for (screen_row, row) in nav.visible_range(geo).enumerate() {
+        for (screen_row, row) in screen.rows.iter().enumerate() {
             let y = 12 + screen_row as i32 * 10;
 
-            let text_color = if row == nav.selected() {
+            let text_color = if row.selected {
                 Rectangle::new(Point::new(0, y), Size::new(123, 10))
                     .into_styled(PrimitiveStyleBuilder::new()
                         .fill_color(BinaryColor::On)
@@ -298,13 +292,9 @@ impl DisplayController {
                 BinaryColor::On
             };
 
-            let (label, runnable): (&str, bool) = match menu_type.item_index(row) {
-                None => ("<-", true),
-                Some(i) => match items.get(i) {
-                    Some(item) => (&item.label, item.runnable),
-                    None => continue,
-                },
-            };
+            // The back row's glyph is this panel's, which is why the screen hands it over with
+            // no label: `<-` in sixteen columns and an arrow on 128x64 are not the same string.
+            let label = if row.is_back { "<-" } else { row.label.as_str() };
 
             self.text_style_medium_small.set_text_color(Some(text_color));
             Text::with_text_style(label, Point::new(2, y),
@@ -316,16 +306,27 @@ impl DisplayController {
                 .draw(&mut self.display)
                 .unwrap();
 
-            // A routine the machine cannot currently run -- no scale, no conductivity probe.
-            // A marker rather than dimmed text, because this panel is one bit deep and has no
-            // dimmer to draw with; and at the right edge rather than appended to the label,
-            // because the label is a borrowed `&str` and building an owned one per row would
-            // allocate on a loop that runs every frame.
-            if !runnable {
-                Text::with_text_style("!", Point::new(118, y),
+            // The value column, right-aligned. An info value -- an SSID, an address, a
+            // recurrence -- is drawn here too: this panel has twenty columns rather than the
+            // character LCD's four, so it fits where the GS3's smaller display needed a row
+            // of its own.
+            //
+            // `Unicode` rather than the GS3's `Ascii`: this panel's fonts have a degree sign,
+            // and the value column has room for it.
+            let value = row
+                .info
+                .as_ref()
+                .map(|info| alloc::string::String::from(info.as_str()))
+                .or_else(|| {
+                    row.value.map(|value| {
+                        alloc::string::String::from(value.text(UnitStyle::Unicode).as_str())
+                    })
+                });
+            if let Some(value) = value.as_deref() {
+                Text::with_text_style(value, Point::new(121, y),
                     self.text_style_medium_small,
                     TextStyleBuilder::new()
-                        .alignment(Alignment::Left)
+                        .alignment(Alignment::Right)
                         .baseline(Baseline::Top)
                         .build())
                     .draw(&mut self.display)
@@ -334,166 +335,54 @@ impl DisplayController {
             self.text_style_medium_small.set_text_color(Some(BinaryColor::On));
         }
 
-        self.render_scroll_bar(nav, geo, 12, 64);
+        self.render_scroll_bar(screen.nav, screen.geometry, 12, 64);
     }
 
-    /// The Improv provisioning window, entered from the settings menu.
+    /// One big number, centred, with what the buttons do under it.
     ///
-    /// Reports what the *radio* says, not what this processor last asked for: the window is
-    /// opened by a command that the controller can refuse -- it does, while the machine is busy
-    /// -- so a screen that assumed success would claim to be pairable when nothing was
-    /// advertising. "Not open" is a real outcome and says so.
-    ///
-    /// The staleness check is the one the dual boiler's `W` icon documents, for the same
-    /// reason: `comms_status` is a latch, so a comms processor that stopped reporting would
-    /// otherwise leave a standing invitation to pair on a screen with nothing behind it.
-    fn render_wifi_provisioning(&mut self) {
-        use variegated_controller_types::{wifi::ImprovState, COMMS_STATUS_STALE_AFTER};
+    /// Shared by both editors: a time and a temperature are drawn the same way here, because
+    /// the only difference between them is the string, and which half of a clock is selected
+    /// is something this panel cannot show anyway -- it has no inverse video inside a run of
+    /// text and no second colour.
+    fn render_editor_value(&mut self, value: &str, unit: &str) {
+        let mut text = alloc::string::String::from(value);
+        text.push_str(unit);
 
-        Text::with_text_style("WiFi Setup", Point::new(64, 0), self.text_style_medium_small, TextStyleBuilder::new()
-            .alignment(Alignment::Center)
-            .baseline(Baseline::Top)
-            .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        Line::new(Point::new(0, 10), Point::new(128, 10))
-            .into_styled(PrimitiveStyleBuilder::new()
-                .stroke_color(BinaryColor::On)
-                .stroke_width(1)
+        Text::with_text_style(&text, Point::new(64, 20), self.text_style_large,
+            TextStyleBuilder::new()
+                .alignment(Alignment::Center)
+                .baseline(Baseline::Top)
                 .build())
             .draw(&mut self.display)
             .unwrap();
 
-        let comms_stale = self.status.comms_status_age
-            .map(|age| age >= COMMS_STATUS_STALE_AFTER)
-            .unwrap_or(true);
-
-        let (state_line, hint) = if comms_stale {
-            ("No comms", "")
-        } else {
-            match self.status.comms_status.as_ref().map(|comms| comms.improv) {
-                Some(ImprovState::AwaitingAuthorization) | Some(ImprovState::Authorized) => {
-                    ("Ready to pair", "improv-wifi.com")
-                }
-                Some(ImprovState::Provisioning) => ("Connecting...", ""),
-                Some(ImprovState::Provisioned) => ("Connected", ""),
-                Some(ImprovState::Stopped) | None => ("Not open", "Machine busy?"),
-            }
-        };
-
-        Text::with_text_style(state_line, Point::new(64, 20), self.text_style_medium, TextStyleBuilder::new()
-            .alignment(Alignment::Center)
-            .baseline(Baseline::Top)
-            .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        Text::with_text_style(hint, Point::new(64, 42), self.text_style_small, TextStyleBuilder::new()
-            .alignment(Alignment::Center)
-            .baseline(Baseline::Top)
-            .build())
-            .draw(&mut self.display)
-            .unwrap();
-    }
-
-    async fn render_settings_information(&mut self) {
-        Text::with_text_style("Information", Point::new(64, 0), self.text_style_medium_small, TextStyleBuilder::new()
-            .alignment(Alignment::Center)
-            .baseline(Baseline::Top)
-            .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        Line::new(Point::new(0, 10), Point::new(128, 10))
-            .into_styled(PrimitiveStyleBuilder::new()
-                .stroke_color(BinaryColor::On)
-                .stroke_width(1)
+        Text::with_text_style("Rotate to adjust", Point::new(64, 45), self.text_style_small,
+            TextStyleBuilder::new()
+                .alignment(Alignment::Center)
+                .baseline(Baseline::Top)
                 .build())
             .draw(&mut self.display)
             .unwrap();
 
-        // Display WiFi status and time
-        let mut y_pos = 14;
-        if let Some(comms) = &self.status.comms_status {
-            let wifi_status = if comms.wifi_connected { "WiFi: Connected" } else { "WiFi: No" };
-            Text::with_baseline(wifi_status, Point::new(0, y_pos), self.text_style_small, Baseline::Top)
-                .draw(&mut self.display)
-                .unwrap();
-            y_pos += 7;
-            
-            // Display current time if available
-            if let Some(timestamp) = comms.timestamp {
-                // Simple time display - shows hours and minutes in UTC
-                let total_seconds = timestamp;
-                let hours = (total_seconds / 3600) % 24;
-                let minutes = (total_seconds / 60) % 60;
-                let seconds = total_seconds % 60;
-                let time_str = format!("Time: {:02}:{:02}:{:02} UTC", hours, minutes, seconds);
-                Text::with_baseline(&time_str, Point::new(0, y_pos), self.text_style_small, Baseline::Top)
-                    .draw(&mut self.display)
-                    .unwrap();
-                y_pos += 7;
-            }
-        } else {
-            Text::with_baseline("WiFi: Unknown", Point::new(0, y_pos), self.text_style_small, Baseline::Top)
-                .draw(&mut self.display)
-                .unwrap();
-            y_pos += 7;
-        }
-        
-        y_pos += 3; // Add spacing
-        
-        // Display basic machine information
-        Text::with_baseline("Machine:", Point::new(0, y_pos), self.text_style_small, Baseline::Top)
-            .draw(&mut self.display)
-            .unwrap();
-        y_pos += 7;
-        
-        Text::with_baseline("Single Boiler", Point::new(0, y_pos), self.text_style_small, Baseline::Top)
-            .draw(&mut self.display)
-            .unwrap();
-        y_pos += 7;
-        
-        Text::with_baseline("FW: v0.1.0", Point::new(0, y_pos), self.text_style_small, Baseline::Top)
-            .draw(&mut self.display)
-            .unwrap();
-        y_pos += 7;
-        
-        y_pos += 3; // Add spacing
-        
-        // Display peripheral status
-        Text::with_baseline("Peripherals:", Point::new(0, y_pos), self.text_style_small, Baseline::Top)
-            .draw(&mut self.display)
-            .unwrap();
-        y_pos += 7;
-        
-        // Check for the group's scale, whichever make this build has
-        let scale_status = if let Some(scale_info) = self.status.peripheral_status.peripherals.get(&GROUP_SCALE_PERIPHERAL_ID) {
-            if scale_info.peripheral_type == PeripheralType::Scale {
-                if scale_info.is_available {
-                    "Scale: Connected"
-                } else {
-                    "Scale: Disconnected"
-                }
-            } else {
-                "Scale: Unknown"
-            }
-        } else {
-            "Scale: Not found"
-        };
-        
-        Text::with_baseline(scale_status, Point::new(0, y_pos), self.text_style_small, Baseline::Top)
-            .draw(&mut self.display)
-            .unwrap();
-
-        Text::with_text_style("Press button to go back", Point::new(64, 56), self.text_style_small, TextStyleBuilder::new()
-            .alignment(Alignment::Center)
-            .baseline(Baseline::Top)
-            .build())
+        Text::with_text_style("Press to confirm", Point::new(64, 55), self.text_style_small,
+            TextStyleBuilder::new()
+                .alignment(Alignment::Center)
+                .baseline(Baseline::Top)
+                .build())
             .draw(&mut self.display)
             .unwrap();
     }
+
+    // `render_wifi_provisioning` was here: a screen of its own for the Improv window, reached
+    // by a `Settings` row that both opened the window and navigated. The shared tree's
+    // `Wi-Fi Setup` row does what the GS3's does -- sends the command and stays put, with the
+    // row's *value* reporting what the radio says. The staleness rule survives: `comms_status`
+    // is a latch, and `MenuContext::from_status` is where a stale one stops being reported.
+
+    // `render_settings_information` was here -- Wi-Fi state, a UTC clock, "Single Boiler",
+    // "FW: v0.1.0", and whether the scale was connected. The merged tree has no `Information`
+    // row and no `Debug info` row, by decision: `Wi-Fi Info` carries the connectivity half and
+    // the rest is the web UI's, which can show more of it than twenty columns ever could.
 
     async fn render_idle_state(&mut self, substate: IdleSubState) {
         // Check machine mode first
@@ -734,148 +623,13 @@ impl DisplayController {
             .unwrap();
     }
 
-    async fn render_scale_settings(&mut self, substate: ScaleSettingsSubState) {
-        let group = self.status.get_group_status(SingleGroup.as_index()).unwrap();
-
-        // Render title from menu type
-        Text::with_text_style("Scale Settings", Point::new(64, 0), self.text_style_medium_small,
-                              TextStyleBuilder::new()
-                                  .alignment(Alignment::Center)
-                                  .baseline(Baseline::Top)
-                                  .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        // Draw separator line
-        Line::new(Point::new(0, 10), Point::new(128, 10))
-            .into_styled(PrimitiveStyleBuilder::new()
-                .stroke_color(BinaryColor::On)
-                .stroke_width(1)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-           let back_selected = substate.eq(&ScaleSettingsSubState::BackSelected);
-            let back_color = if back_selected {
-                Rectangle::new(Point::new(0, 0), Size::new(20, 10))
-                    .into_styled(PrimitiveStyleBuilder::new()
-                        .fill_color(BinaryColor::On)
-                        .build())
-                    .draw(&mut self.display)
-                    .unwrap();
-                BinaryColor::Off
-            } else {
-                BinaryColor::On
-            };
-
-            self.text_style_medium_small.set_text_color(Some(back_color));
-            Text::with_text_style("<-", Point::new(0, 0), self.text_style_medium_small,
-                                  TextStyleBuilder::new()
-                                      .alignment(Alignment::Left)
-                                      .baseline(Baseline::Top)
-                                      .build())
-                .draw(&mut self.display)
-                .unwrap();
-            self.text_style_medium_small.set_text_color(Some(BinaryColor::On));
-        
-        
-        Text::with_text_style(group.output_weight.map_or("-".to_string(), |t| format!("{:.1} g", t)).as_str(), Point::new(64, 14), self.text_style_large, TextStyleBuilder::new()
-            .alignment(Alignment::Center)
-            .baseline(Baseline::Top)
-            .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        Text::with_text_style(group.output_flow_rate.map_or("-".to_string(), |t| format!("{:.1} ml/s", t)).as_str(), Point::new(64, 30), self.text_style_medium_small, TextStyleBuilder::new()
-            .alignment(Alignment::Center)
-            .baseline(Baseline::Top)
-            .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-
-        let (tare_color, cal_zero_color, cal_hundered_color) = match substate {
-            ScaleSettingsSubState::BackSelected | ScaleSettingsSubState::NoneSelected => {
-                (BinaryColor::On, BinaryColor::On, BinaryColor::On)
-            }
-            ScaleSettingsSubState::TareSelected => {
-                Rectangle::new(Point::new(20, 42), Size::new(88, 12))
-                    .into_styled(PrimitiveStyleBuilder::new()
-                        .fill_color(BinaryColor::On)
-                        .build())
-                    .draw(&mut self.display)
-                    .unwrap();
-
-                (BinaryColor::Off, BinaryColor::On, BinaryColor::On)
-            }
-            ScaleSettingsSubState::CalibrateZeroSelected => {
-                Rectangle::new(Point::new(0, 52), Size::new(55, 12))
-                    .into_styled(PrimitiveStyleBuilder::new()
-                        .fill_color(BinaryColor::On)
-                        .build())
-                    .draw(&mut self.display)
-                    .unwrap();
-
-                (BinaryColor::On, BinaryColor::Off, BinaryColor::On)
-            }
-            ScaleSettingsSubState::Calibrate100gSelected => {
-                Rectangle::new(Point::new(73, 52), Size::new(55, 12))
-                    .into_styled(PrimitiveStyleBuilder::new()
-                        .fill_color(BinaryColor::On)
-                        .build())
-                    .draw(&mut self.display)
-                    .unwrap();
-
-                (BinaryColor::On, BinaryColor::On, BinaryColor::Off)
-            }
-        };
-
-
-        self.text_style_medium_small.set_text_color(Some(tare_color));
-
-        Text::with_text_style(
-            "Tare",
-            Point::new(64, 52),
-            self.text_style_medium_small,
-            TextStyleBuilder::new()
-                .alignment(Alignment::Center)
-                .baseline(Baseline::Bottom)
-                .build()
-        )
-            .draw(&mut self.display)
-            .unwrap();
-
-        self.text_style_medium_small.set_text_color(Some(cal_zero_color));
-
-        Text::with_text_style(
-            "Zero Cal",
-            Point::new(16, 62),
-            self.text_style_medium_small,
-            TextStyleBuilder::new()
-                .alignment(Alignment::Left)
-                .baseline(Baseline::Bottom)
-                .build()
-        )
-            .draw(&mut self.display)
-            .unwrap();
-
-        self.text_style_medium_small.set_text_color(Some(cal_hundered_color));
-
-        Text::with_text_style(
-            "100g Cal",
-            Point::new(112, 62),
-            self.text_style_medium_small,
-            TextStyleBuilder::new()
-                .alignment(Alignment::Right)
-                .baseline(Baseline::Bottom)
-                .build()
-        )
-            .draw(&mut self.display)
-            .unwrap();
-
-
-        self.text_style_medium_small.set_text_color(Some(BinaryColor::On));
-    }
+    // `render_scale_settings` was here: a bespoke screen with a live weight, a live flow rate,
+    // and four hand-positioned labels highlighted by matching on a five-state enum. It is an
+    // ordinary list now, drawn by `render_menu` like every other.
+    //
+    // The live readouts are what is genuinely lost, and they were the reason for the bespoke
+    // layout. They belong on the brewing screen rather than behind a settings menu -- which is
+    // where this panel already shows them.
 
     async fn render_manual_brew(&mut self) {
         // Title
@@ -1501,195 +1255,17 @@ impl DisplayController {
         }
     }
     
-    /// Render routine parameters view (follows ListMenu pattern exactly)
-    async fn render_routine_parameters(&mut self, routine_index: RoutineIndex, edit_state: &RoutineParameterEditState) {
-        // Title (same as list menu)
-        Text::with_text_style(&edit_state.routine_name, Point::new(64, 0), self.text_style_medium_small, 
-            TextStyleBuilder::new()
-                .alignment(Alignment::Center)
-                .baseline(Baseline::Top)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
+    // `render_routine_parameters`, `render_parameter_manipulation`,
+    // `render_config_value_edit` and `render_config_value_edit_with_title` were here, along
+    // with `render_scale_settings`, `render_settings_information` and
+    // `render_wifi_provisioning`. Seven renderers for seven screens that were each their own
+    // `UIState`; `render_menu` draws all of them now, because the tree is what knows which
+    // screen it is on.
+    //
+    // The parameter screen's two-row gap went with them. It drew parameters at an item-space
+    // index and Execute at a selection-space one, which is the same class of mistake as the
+    // over-scroll: one list, counted twice.
 
-        // Separator line (same as list menu)
-        Line::new(Point::new(0, 10), Point::new(128, 10))
-            .into_styled(PrimitiveStyleBuilder::new()
-                .stroke_color(BinaryColor::On)
-                .stroke_width(1)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        // Get routine to display parameters
-        let mut repo = self.routine_repository.lock().await;
-        if let Some(routine) = repo.get_routine(routine_index).await {
-            let params = routine.parameters();
-            let geo = edit_state.geometry(params.len());
-
-            // Row space, like the list menu. The old loop drew parameters at
-            // `p - scroll_offset` (an item-space index) and Execute at
-            // `execute_index - scroll_offset` where `execute_index = params.len() + 1` (a
-            // selection-space index), which left a two-row gap before "Execute Routine". Both
-            // are the same index now, so the gap closes.
-            for (screen_row, row) in edit_state.nav.visible_range(geo).enumerate() {
-                let y = 12 + screen_row as i32 * 10;
-
-                let label = match edit_state.row_kind(row, params.len()) {
-                    ParameterRow::Back => "<-".to_string(),
-                    ParameterRow::Execute => "Execute Routine".to_string(),
-                    ParameterRow::Parameter(position) => match params.get(position) {
-                        Some(param) => {
-                            let current_value = edit_state
-                                .values
-                                .get(position)
-                                .unwrap_or(param.default);
-                            // `Unicode`: this panel's font has the degree sign. The GS3's
-                            // does not, and drops the whole row rather than the glyph.
-                            let value_str =
-                                format_value(current_value, param.unit, UnitStyle::Unicode);
-                            format!("{} ({})", param.name, value_str)
-                        }
-                        None => continue,
-                    },
-                };
-
-                let text_color = if row == edit_state.nav.selected() {
-                    Rectangle::new(Point::new(0, y), Size::new(123, 10))
-                        .into_styled(PrimitiveStyleBuilder::new()
-                            .fill_color(BinaryColor::On)
-                            .build())
-                        .draw(&mut self.display)
-                        .unwrap();
-                    BinaryColor::Off
-                } else {
-                    BinaryColor::On
-                };
-
-                self.text_style_medium_small.set_text_color(Some(text_color));
-                Text::with_text_style(&label, Point::new(2, y),
-                    self.text_style_medium_small,
-                    TextStyleBuilder::new()
-                        .alignment(Alignment::Left)
-                        .baseline(Baseline::Top)
-                        .build())
-                    .draw(&mut self.display)
-                    .unwrap();
-                self.text_style_medium_small.set_text_color(Some(BinaryColor::On));
-            }
-
-            self.render_scroll_bar(edit_state.nav, geo, 12, 64);
-        }
-    }
-    
-    /// Render parameter manipulation view
-    async fn render_parameter_manipulation(&mut self, param_name: &str, current_value: f32, param_unit: Option<ParameterUnit>) {
-        // Parameter name as title
-        Text::with_text_style(param_name, Point::new(64, 0), self.text_style_medium_small, 
-            TextStyleBuilder::new()
-                .alignment(Alignment::Center)
-                .baseline(Baseline::Top)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        // Separator line
-        Line::new(Point::new(0, 10), Point::new(128, 10))
-            .into_styled(PrimitiveStyleBuilder::new()
-                .stroke_color(BinaryColor::On)
-                .stroke_width(1)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        // Current value prominently displayed with unit
-        let value_text = format_value(current_value, param_unit, UnitStyle::Unicode);
-        Text::with_text_style(&value_text, Point::new(64, 20), self.text_style_large,
-            TextStyleBuilder::new()
-                .alignment(Alignment::Center)
-                .baseline(Baseline::Top)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        // Adjustment instructions
-        Text::with_text_style("Rotate to adjust", Point::new(64, 45), self.text_style_small,
-            TextStyleBuilder::new()
-                .alignment(Alignment::Center)
-                .baseline(Baseline::Top)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-        
-        Text::with_text_style("Press to confirm", Point::new(64, 55), self.text_style_small,
-            TextStyleBuilder::new()
-                .alignment(Alignment::Center)
-                .baseline(Baseline::Top)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-    }
-    
-    async fn render_config_value_edit(&mut self, config_type: &ConfigEditType, current_value: f32) {
-        // Generate appropriate title and unit based on config type
-        let (title, unit) = match config_type {
-            ConfigEditType::BoilerTemperature => ("Boiler Temperature", "°C"),
-            ConfigEditType::SteamTemperature => ("Steam Temperature", "°C"),
-        };
-
-        self.render_config_value_edit_with_title(title, current_value, unit).await;
-    }
-    
-    async fn render_config_value_edit_with_title(&mut self, title: &str, current_value: f32, unit: &str) {
-        // Title
-        Text::with_text_style(title, Point::new(64, 0), self.text_style_medium_small, 
-            TextStyleBuilder::new()
-                .alignment(Alignment::Center)
-                .baseline(Baseline::Top)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        // Separator line
-        Line::new(Point::new(0, 10), Point::new(128, 10))
-            .into_styled(PrimitiveStyleBuilder::new()
-                .stroke_color(BinaryColor::On)
-                .stroke_width(1)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        // Current value prominently displayed with unit
-        let value_text = if unit.is_empty() {
-            format!("{:.1}", current_value)
-        } else {
-            format!("{:.1} {}", current_value, unit)
-        };
-        Text::with_text_style(&value_text, Point::new(64, 20), self.text_style_large,
-            TextStyleBuilder::new()
-                .alignment(Alignment::Center)
-                .baseline(Baseline::Top)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-
-        // Adjustment instructions
-        Text::with_text_style("Rotate to adjust", Point::new(64, 45), self.text_style_small,
-            TextStyleBuilder::new()
-                .alignment(Alignment::Center)
-                .baseline(Baseline::Top)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-        
-        Text::with_text_style("Press to confirm", Point::new(64, 55), self.text_style_small,
-            TextStyleBuilder::new()
-                .alignment(Alignment::Center)
-                .baseline(Baseline::Top)
-                .build())
-            .draw(&mut self.display)
-            .unwrap();
-    }
 }
 
 #[embassy_executor::task]

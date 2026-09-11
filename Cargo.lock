@@ -5999,6 +5999,7 @@ dependencies = [
  "variegated-machine-menu",
  "variegated-mcp9600",
  "variegated-menu",
+ "variegated-menu-content",
  "variegated-timekeeping",
  "w25q32jv",
 ]

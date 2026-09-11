@@ -253,6 +253,92 @@ fn a_screen_is_a_list_or_an_editor_and_not_both() {
     }
 }
 
+/// Copying a screen out of its data changes nothing about it.
+///
+/// The copy exists so a renderer in another task can draw without holding the fetched lists.
+/// If it lost or altered anything on the way, that renderer would be drawing a screen the
+/// input task never resolved -- which is the disagreement the copy exists to prevent.
+#[test]
+fn an_owned_screen_says_the_same_thing() {
+    for profile in [MenuProfile::GS3, MenuProfile::for_machine(Machine::Silvia)] {
+        for shape in shapes() {
+            for menu in list_menus() {
+                let mut machine = MenuMachine::closed();
+                machine.handle_open(menu);
+
+                let data = shape.data();
+                let length = rows(menu, &data, &profile).len();
+                for _ in 0..length.max(1) {
+                    let data = shape.data();
+                    let Some(screen) = machine.screen(&data, &profile) else { continue };
+                    let owned = screen.to_owned(&shape.ctx, "an-ssid");
+
+                    assert_eq!(owned.id, screen.id, "{}: {menu:?} changed screen", shape.name);
+                    assert_eq!(owned.rows.len(), screen.rows.len(), "{}: rows lost", shape.name);
+                    assert_eq!(owned.selected, screen.selected, "{}: selection moved", shape.name);
+                    assert_eq!(owned.position, screen.position, "{}: position moved", shape.name);
+                    assert_eq!(owned.empty, screen.empty, "{}: emptiness changed", shape.name);
+                    assert_eq!(owned.title.as_str(), screen.title, "{}: title cut", shape.name);
+
+                    for (copied, original) in owned.rows.iter().zip(screen.rows.iter()) {
+                        assert_eq!(
+                            copied.label.as_str(),
+                            original.label(&shape.ctx),
+                            "{}: {menu:?} label cut by the copy",
+                            shape.name
+                        );
+                        assert_eq!(copied.value, original.value(&shape.ctx), "{}: value", shape.name);
+                        assert_eq!(copied.selected, original.selected, "{}: mark", shape.name);
+                        assert_eq!(copied.is_back, original.is_back(), "{}: back row", shape.name);
+                    }
+
+                    // The thumb is arithmetic over `nav` and `geometry`, both copied; if either
+                    // drifted the scrollbar would disagree with the rows beside it.
+                    assert_eq!(owned.thumb(52), screen.thumb(52), "{}: thumb", shape.name);
+
+                    machine.handle(MenuIntent::Next, &data, &shape.ctx, &profile);
+                }
+            }
+        }
+    }
+}
+
+/// Every label a copy has to hold fits the buffer it is copied into.
+///
+/// `heapless::String::push_str` truncates rather than failing, so an undersized
+/// `ROW_LABEL_LEN` would silently shorten a routine name -- and the row would still be
+/// pressable, still run the right routine, and read wrong.
+#[test]
+fn no_label_is_truncated_by_the_copy() {
+    for profile in [MenuProfile::GS3, MenuProfile::for_machine(Machine::Silvia)] {
+        for shape in shapes() {
+            for menu in list_menus() {
+                let mut machine = MenuMachine::closed();
+                machine.handle_open(menu);
+                let data = shape.data();
+                let Some(screen) = machine.screen(&data, &profile) else { continue };
+
+                for row in screen.rows.iter() {
+                    assert!(
+                        row.label(&shape.ctx).len() <= crate::view::ROW_LABEL_LEN,
+                        "{}: {menu:?} has a {}-byte label against a {}-byte buffer",
+                        shape.name,
+                        row.label(&shape.ctx).len(),
+                        crate::view::ROW_LABEL_LEN
+                    );
+                }
+                assert!(
+                    screen.title.len() <= crate::view::TITLE_LEN,
+                    "{}: {menu:?} has a {}-byte title against a {}-byte buffer",
+                    shape.name,
+                    screen.title.len(),
+                    crate::view::TITLE_LEN
+                );
+            }
+        }
+    }
+}
+
 /// The back row is the first row, and draws no content of its own.
 ///
 /// Each panel draws its own glyph for it -- `<-` in sixteen columns and an arrow on 128x64 are
