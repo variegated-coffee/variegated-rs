@@ -419,7 +419,15 @@ impl Default for DualBoilerSingleGroupPersistentConfiguration {
                 heating_element_interlock: false,
                 max_shot_logs: 100,
                 log_sample_decimation: 1,
-                prevent_start_on_empty_tank: false,
+                // On. This machine has a real tank sensor -- an FDC1004 on CIN4 -- and running
+                // the pump dry is what happens without this. It reaches a machine only when the
+                // stored blob is absent or fails CRC, though: a GS3 that has ever saved a
+                // setting holds `false` here from when that was the default, and those bytes
+                // decode cleanly. Such a machine turns it on once, from the menu or the web.
+                prevent_start_on_empty_tank: true,
+                // Left on: a routine whose puck is already wet is better finished than
+                // abandoned. It governs routines only -- a service-boiler fill stops on an
+                // empty tank whatever this says.
                 allow_continue_on_empty_tank: true,
             },
             brew_boiler: BoilerConfiguration {
@@ -438,6 +446,13 @@ impl Default for DualBoilerSingleGroupPersistentConfiguration {
                 pressure_sensor_kalman_parameters: None,
                 fill_config: None, // Brew boiler typically doesn't auto-fill
                 supply_tank_index: Some(0),
+                // **Must stay `None`, and this is not the asymmetry it looks like.** No level
+                // sensor is fitted to this boiler -- the GS3 builds exactly two FDC1004 channels,
+                // CIN3 for the steam boiler and CIN4 for the tank -- so `get_water_level` is
+                // `None` forever. `is_boiler_level_safe` treats a silent sensor as unsafe
+                // whenever a minimum is configured, which is correct, and is exactly what makes
+                // a value here fatal: brew heating would clamp to zero on every pass and the
+                // machine would never reach temperature again. Pinned by a test.
                 minimum_safe_level: None,
             },
             steam_boiler: BoilerConfiguration {
@@ -459,7 +474,16 @@ impl Default for DualBoilerSingleGroupPersistentConfiguration {
                     pump_configuration: None,
                 }),
                 supply_tank_index: Some(0),
-                minimum_safe_level: None,
+                // Dry-fire protection, and the one boiler that can have it: CIN3 reads this
+                // level. Equal to `fill_threshold` above deliberately -- that is the only value
+                // with no dead band. Set it higher and there is a window where the boiler
+                // refuses to heat *and* refuses to fill, with nothing to close it; set it lower
+                // and the element runs in the band the fill is already trying to correct.
+                //
+                // The sensor is binary, 0 or 100, so any value in 1..=100 behaves identically
+                // today. The number is chosen for what it would mean if a proportional sensor
+                // were ever fitted, and the relation to `fill_threshold` is what the test pins.
+                minimum_safe_level: Some(20),
             },
             group: GroupConfiguration {
                 flow_rate_pid_parameters: pump_flow_rate_params,
@@ -489,7 +513,13 @@ impl Default for DualBoilerSingleGroupPersistentConfiguration {
             tank: TankConfiguration {
                 low_level_warning_threshold: None,
                 water_level_sensor_kalman_parameters: None,
-                empty_threshold: None,
+                // Below this the tank counts as empty. The sensor is binary -- the transformer
+                // maps anything under 60 pF, underflow included, to 0 -- so the only readings
+                // are 0 and 100 and any value in 1..=100 would behave the same. Without a
+                // threshold at all `is_tank_empty` short-circuits to `false` without reading the
+                // sensor, which was one of the two independent reasons this interlock had never
+                // fired.
+                empty_threshold: Some(20),
             },
             // Steam wand config - always present, defaults change based on feature
             steam_wand: {
@@ -632,20 +662,48 @@ mod tests {
         assert!(config.tank_config(1).is_none(), "this machine has one tank");
     }
 
-    /// What ships today: the guard is off and no threshold is configured.
+    /// **The shipped defaults refuse a brew on an empty tank.**
     ///
-    /// Two independent reasons the interlock cannot fire, either of which alone would disable
-    /// it. Pinned so that turning it on is a visible change to this test rather than a quiet
-    /// edit to a defaults block.
+    /// Both halves are needed and either alone disables the interlock: the policy flag, and a
+    /// threshold for `is_tank_empty` to compare against. Until this change neither was set, so
+    /// the guard could not fire for two independent reasons.
+    ///
+    /// This pins the *defaults*, which is all a test can reach. A machine with a stored blob
+    /// keeps whatever it saved when the old defaults shipped, and turns the guard on by hand.
     #[test]
-    fn the_shipped_empty_tank_defaults_are_currently_off() {
+    fn the_shipped_defaults_block_a_brew_on_an_empty_tank() {
         let config = DualBoilerSingleGroupConfiguration::default();
 
-        assert!(!config.machine_config().prevent_start_on_empty_tank);
-        assert_eq!(config.tank_config(0).and_then(|tank| tank.empty_threshold), None);
+        assert!(config.machine_config().prevent_start_on_empty_tank);
+        assert_eq!(config.tank_config(0).and_then(|tank| tank.empty_threshold), Some(20));
         assert!(
-            !should_block_water_operation(config.machine_config(), true, false),
-            "with the feature off, even an empty tank must not block"
+            should_block_water_operation(config.machine_config(), true, false),
+            "an empty tank must refuse a standalone operation"
+        );
+        assert!(
+            !should_block_water_operation(config.machine_config(), false, false),
+            "a tank with water in it must never block"
+        );
+    }
+
+    /// **The steam boiler refuses to heat dry, and heats when full.**
+    ///
+    /// Both directions, because a guard that only ever refuses is indistinguishable from a
+    /// machine that cannot heat. Tested against the sensor's only two readings: the transformer
+    /// maps every measurement to 0 or 100, so these are not sampled values but the whole domain.
+    #[test]
+    fn the_gs3_steam_boiler_refuses_to_heat_dry_and_allows_it_full() {
+        let config = DualBoilerSingleGroupConfiguration::default();
+        let steam = config.boiler_config(STEAM).expect("the steam boiler resolves");
+
+        assert!(
+            !is_boiler_level_safe(Some(0), steam),
+            "an empty steam boiler must not be heated"
+        );
+        assert!(is_boiler_level_safe(Some(100), steam), "a full steam boiler must heat");
+        assert!(
+            !is_boiler_level_safe(None, steam),
+            "a silent sensor must read as unsafe once a minimum is configured"
         );
     }
 }
