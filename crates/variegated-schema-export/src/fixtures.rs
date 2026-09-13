@@ -203,10 +203,17 @@ fn status_maximal() -> Status {
                         value: 4.0,
                         binding: true,
                     }),
-                    // The model's own answer for this fixture rather than an arbitrary number:
-                    // 0.241 * 1937.5/60 - 0.719 * 9.0 = 1.311, and 1.3125 is the nearest value
-                    // exact in f32. A fixture that contradicted its own rpm and pressure would
-                    // show a generated client the wrong relationship between three fields.
+                    // **Frozen, and deliberately no longer the live model's answer.** It was
+                    // when it was written: 0.241 * 1937.5/60 - 0.719 * 9.0 = 1.311, of which
+                    // 1.3125 is the nearest value exact in f32. The model has since been
+                    // recalibrated -- see `command::status::pump_flow_rate` -- and this was
+                    // *not* updated with it, because the number is asserted downstream by
+                    // plantlet's `uplink-v3-mapping.test.ts` and regenerates four committed
+                    // files under the comms firmware's `frontend/fixtures/`.
+                    //
+                    // So do not "fix" this to agree with the model. A fixture describes the
+                    // schema it was frozen against; re-deriving it here changes a published
+                    // artifact and nothing in either repository would notice.
                     pump_flow_rate: Some(1.3125),
                     // Between the flowmeter's 2.5 and the pump's 1.3125, which is what fusing
                     // the two has to land on. Deliberately not the `Some(0.0)` the firmware
@@ -885,9 +892,17 @@ pub fn canonical_shot() -> ShotLog {
         // from the sample's own rpm and pressure rather than pinned to a constant, because
         // `pressure` is a parameter here: a fixed number would contradict itself on every
         // sample but one, and this fixture's whole job is to show a client what the fields
-        // mean in relation to each other. The model and its clamp live in
-        // `variegated_controller_lib::command::status::pump_flow_rate`; it is spelled out
-        // rather than called because this crate does not depend on the controller library.
+        // mean in relation to each other. It is spelled out rather than called because this
+        // crate does not depend on the controller library.
+        //
+        // **This is version 11's model, frozen, and no longer the live one.**
+        // `command::status::pump_flow_rate` has since been recalibrated -- 0.300 mL/rev and a
+        // sublinear leak -- and this expression was knowingly left behind. Version 11's
+        // generated fixtures are published and frozen: plantlet's
+        // `packages/shot-log/fixtures/generated/v11.json` carries 7.063292 and 3.4682918, which
+        // are exactly this arithmetic at 1.0 and 6.0 bar. Nothing regenerates or cross-checks
+        // them, so re-syncing this line to the live model would desync a released artifact
+        // silently and permanently. A new model belongs in a new format version.
         pump_flow_rate: Some((0.241 * 1937.5 / 60.0 - 0.719 * pressure).max(0.0)),
         // The two placeholders. `Some(0.0)` is what the firmware writes today, but this file
         // describes the schema rather than the current build, and an all-zero float is the one

@@ -1531,11 +1531,18 @@ mod shot_log_sample_tests {
                         value: 2.75,
                         binding: true,
                     }),
-                    // 1.625 is 0x3FD00000, exact and distinct like the rest. Chosen to be
+                    // 1.625 is 0x3FD00000, exact and distinct like the rest. It was chosen as
                     // the model's own answer for this sample rather than an arbitrary value:
                     // 0.241 * 1937.5/60 - 0.719 * 8.5 = 1.671, and 1.625 is the nearest value
-                    // that is exact in f32. A fixture whose pump flow contradicted its own
-                    // rpm and pressure would teach the next reader the wrong model.
+                    // exact in f32.
+                    //
+                    // **That model has since been recalibrated and this value has not moved.**
+                    // It cannot: it is frozen into `GOLDEN_V11`, whose bytes are asserted
+                    // literally further down this file, and the golden test's own doc forbids
+                    // editing a frozen version without a version bump. The number is therefore
+                    // no longer derivable from `command::status::pump_flow_rate`, and nothing
+                    // here depends on it being -- this crate cannot call that function anyway,
+                    // since the dependency runs the other way.
                     pump_flow_rate: Some(1.625),
                     // 2.125 is 0x40080000. Set between the flowmeter's 2.25 and the pump's
                     // 1.625, which is what a fusion of the two has to be.
