@@ -31,8 +31,8 @@ use variegated_controller_types::timezone::TimezoneSetting;
 use variegated_controller_types::wifi::StoredWifiCredentials;
 use variegated_controller_types::{
     BoilerIndex, CommsStatus, GroupIndex, HeatingElementContentionStrategy, MachineCommand,
-    MachineMode, PumpConfiguration, ScaleSelector, SteamWandIndex, StorageCommand, ValveOpenType,
-    WaterDispersalPumpStrategy, WaterTapIndex,
+    MachineMode, PumpConfiguration, ScaleSelector, SteamWandIndex, StorageCommand,
+    TankConfiguration, TankIndex, ValveOpenType, WaterDispersalPumpStrategy, WaterTapIndex,
 };
 use variegated_log::{log_error, log_info, log_warn};
 
@@ -530,6 +530,12 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
     async fn set_heating_element_contention_strategy(&mut self, strategy: HeatingElementContentionStrategy);
     /// `SetWaterDispersalPumpStrategy`.
     async fn set_water_dispersal_pump_strategy(&mut self, index: WaterTapIndex, strategy: WaterDispersalPumpStrategy);
+    /// `SetPreventStartOnEmptyTank`. Meaningless on a machine with no tank.
+    async fn set_prevent_start_on_empty_tank(&mut self, enabled: bool);
+    /// `SetAllowContinueOnEmptyTank`. Likewise.
+    async fn set_allow_continue_on_empty_tank(&mut self, enabled: bool);
+    /// `SetTankConfiguration`. Likewise, and the index names a tank that may not exist.
+    async fn set_tank_configuration(&mut self, index: TankIndex, config: TankConfiguration);
 
     // ---- The dispatcher ---------------------------------------------------------------
 
@@ -770,6 +776,17 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
             }
             MachineCommand::SetWaterDispersalPumpStrategy(index, strategy) => {
                 self.set_water_dispersal_pump_strategy(index, strategy).await
+            }
+
+            // ---- The empty-tank interlock ----
+            MachineCommand::SetPreventStartOnEmptyTank(enabled) => {
+                self.set_prevent_start_on_empty_tank(enabled).await
+            }
+            MachineCommand::SetAllowContinueOnEmptyTank(enabled) => {
+                self.set_allow_continue_on_empty_tank(enabled).await
+            }
+            MachineCommand::SetTankConfiguration(index, config) => {
+                self.set_tank_configuration(index, config).await
             }
 
             // ---- The rest ----

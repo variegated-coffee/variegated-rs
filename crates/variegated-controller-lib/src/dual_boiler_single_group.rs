@@ -2530,6 +2530,35 @@ impl<
         self.save_persistent_configuration().await;
     }
 
+    async fn set_prevent_start_on_empty_tank(&mut self, enabled: bool) {
+        log_info!("Setting prevent start on empty tank: {}", enabled);
+        self.configuration.persistent.machine.prevent_start_on_empty_tank = enabled;
+        self.save_persistent_configuration().await;
+    }
+
+    async fn set_allow_continue_on_empty_tank(&mut self, enabled: bool) {
+        log_info!("Setting allow continue on empty tank: {}", enabled);
+        self.configuration.persistent.machine.allow_continue_on_empty_tank = enabled;
+        self.save_persistent_configuration().await;
+    }
+
+    async fn set_tank_configuration(
+        &mut self,
+        index: variegated_controller_types::TankIndex,
+        config: variegated_controller_types::TankConfiguration,
+    ) {
+        // One tank on this machine, so any other index is a client describing a machine that does
+        // not exist. Refused rather than written to tank 0, which would silently accept a setting
+        // meant for something else.
+        if index != 0 {
+            command::refuse("SetTankConfiguration", "this machine has one tank");
+            return;
+        }
+        log_info!("Setting tank configuration: {:?}", config);
+        self.configuration.persistent.tank = config;
+        self.save_persistent_configuration().await;
+    }
+
     async fn set_heating_element_contention_strategy(
         &mut self,
         strategy: variegated_controller_types::HeatingElementContentionStrategy,

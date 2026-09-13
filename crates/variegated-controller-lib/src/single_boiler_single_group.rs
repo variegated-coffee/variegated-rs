@@ -2035,6 +2035,25 @@ impl<
         command::refuse("SetHeatingElementInterlock", "this machine has one heating element")
     }
 
+    // The empty-tank interlock. This machine has no tank at all -- its `Configuration` synthesizes
+    // one so the published shape matches, but nothing fills it and nothing senses it -- so there
+    // is nothing here to guard and nothing to configure.
+    async fn set_prevent_start_on_empty_tank(&mut self, _enabled: bool) {
+        command::refuse("SetPreventStartOnEmptyTank", "this machine has no water tank")
+    }
+
+    async fn set_allow_continue_on_empty_tank(&mut self, _enabled: bool) {
+        command::refuse("SetAllowContinueOnEmptyTank", "this machine has no water tank")
+    }
+
+    async fn set_tank_configuration(
+        &mut self,
+        _index: variegated_controller_types::TankIndex,
+        _config: variegated_controller_types::TankConfiguration,
+    ) {
+        command::refuse("SetTankConfiguration", "this machine has no water tank")
+    }
+
     async fn set_heating_element_contention_strategy(
         &mut self,
         _strategy: variegated_controller_types::HeatingElementContentionStrategy,
