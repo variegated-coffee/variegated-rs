@@ -1195,14 +1195,22 @@ async fn main_task(spawner: Spawner) -> ! {
         Some(input_volume_sig.sender()),
         |hz| (hz * ML_PER_PULSE) as FlowRateType,
         |pulses| (pulses as f32 * ML_PER_PULSE) as InputVolumeType,
-        // 900 ms with output averaging on -- what this counter has always done, stated rather
-        // than changed. The ring is ten deep and the newest sample is stored before the
-        // lookback runs, so the old `from_secs(1)` only ever reached back nine ticks. This
-        // meter is fine enough (~0.0255 ml/pulse) that it would tolerate a shorter window,
-        // but the signal is the pump PID's process variable, so retuning it is a separate
-        // decision from giving the tacho its own.
-        Duration::from_millis(900),
-        true,
+        // 300 ms, averaging off. This meter resolves ~0.0255 ml/pulse -- about 39 pulses per
+        // millilitre, against the GS3's 2.79 -- so at the ~1.6 ml/s this machine runs it still
+        // counts nearly nineteen pulses per window. The quantisation floor goes from 0.028 to
+        // 0.085 ml/s, which is 5% of working flow and still three times finer in absolute terms
+        // than the GS3 manages at 900 ms.
+        //
+        // What it buys is the delay: 900 ms plus a five-sample output average is ~700 ms of
+        // group delay, and this is ~150. The old comment argued the window should stay because
+        // the signal is the pump PID's process variable -- but that is the argument for
+        // shortening it, not against. A process variable is the one place the lag is paid for
+        // in phase margin rather than in looks.
+        //
+        // Expect a livelier reading and, if the flow-controlled modes hunt, look at the gains
+        // in `single_boiler_config.rs` rather than putting the filtering back.
+        Duration::from_millis(300),
+        false,
     );
 
     let group = Group::new(
