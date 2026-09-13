@@ -711,7 +711,9 @@ impl DisplayController {
 
             // Flow rates on second line  
             let mut line2_parts = Vec::new();
-            if let Some(input_flow) = group_status.input_flow_rate {
+            if let Some(input_flow) =
+                group_status.fused_input_flow_rate.or(group_status.input_flow_rate)
+            {
                 line2_parts.push(format!("In:{:.1}", input_flow));
             }
             if let Some(output_flow) = group_status.output_flow_rate {
@@ -875,7 +877,9 @@ impl DisplayController {
                                 .unwrap();
                             }
 
-                            if let Some(flow) = group_status.input_flow_rate {
+                            if let Some(flow) =
+                                group_status.fused_input_flow_rate.or(group_status.input_flow_rate)
+                            {
                                 // Group input flow rate
                                 Text::with_baseline(
                                     &format!("{:.1}ml/s", flow),
@@ -1149,7 +1153,9 @@ impl DisplayController {
                 .unwrap();
         }
 
-        if let Some(flow_rate) = group_status.input_flow_rate {
+        if let Some(flow_rate) =
+            group_status.fused_input_flow_rate.or(group_status.input_flow_rate)
+        {
             Text::with_baseline(format!("Flow: {:.1} ml/s", flow_rate).as_str(), Point::new(0, 14), self.text_style_small, Baseline::Top)
                 .draw(&mut self.display)
                 .unwrap();

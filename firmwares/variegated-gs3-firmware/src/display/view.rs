@@ -560,7 +560,11 @@ pub fn panel_view<'a>(
             }),
             measured: command(state).and_then(|command| match command {
                 Command::Pressure { .. } => group.and_then(|g| g.pressure),
-                Command::FlowIn { .. } => group.and_then(|g| g.input_flow_rate),
+                // Follows the pump loop rather than the meter: this row is measured-against-target,
+                // and showing a quantity the loop is not regulating would misread as error.
+                Command::FlowIn { .. } => {
+                    group.and_then(|g| g.fused_input_flow_rate.or(g.input_flow_rate))
+                }
                 Command::Duty { .. } => None,
             }),
             elapsed_seconds: group
@@ -572,7 +576,7 @@ pub fn panel_view<'a>(
             water_in_ml: group
                 .and_then(|g| g.current_brew.as_ref())
                 .and_then(|brew| brew.brew_input_volume),
-            flow_in_ml_s: group.and_then(|g| g.input_flow_rate),
+            flow_in_ml_s: group.and_then(|g| g.fused_input_flow_rate.or(g.input_flow_rate)),
         }),
 
         DisplayMode::RoutineExecution => {

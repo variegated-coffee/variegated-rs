@@ -555,7 +555,8 @@ impl LcdDisplayState {
     pub fn format_brewing_row2(&self) -> String {
         let group_status = self.shared_state.status.get_group_status(SingleGroupControllerGroups::SingleGroup.as_index());
 
-        let flow_rate = group_status.and_then(|status| status.input_flow_rate);
+        let flow_rate = group_status
+            .and_then(|status| status.fused_input_flow_rate.or(status.input_flow_rate));
         let weight = group_status.and_then(|status| status.output_weight);
         let brew_time = group_status.and_then(|status| status.current_brew.as_ref().map(|b| b.brew_time));
 
