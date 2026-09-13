@@ -450,6 +450,20 @@ impl From<SingleBoilerSingleGroupConfiguration> for Configuration {
         };
         configuration.insert_tank_configuration(0, tank_config);
 
+        // Stated rather than inherited from `MachineConfiguration::default()`. The value is the
+        // same today, so this changes nothing -- it is here so that it cannot change by
+        // accident. This machine has no tank, and a default flipped for the benefit of machines
+        // that do would otherwise have it publishing a guard it has nothing to guard.
+        //
+        // It would be inert if that happened -- with no tank, `tank_empty_threshold` resolves to
+        // `None` and the guard cannot fire -- so what this prevents is a web UI offering a
+        // switch that does nothing, rather than a misbehaving machine.
+        configuration.machine_config = variegated_controller_types::MachineConfiguration {
+            prevent_start_on_empty_tank: false,
+            allow_continue_on_empty_tank: true,
+            ..variegated_controller_types::MachineConfiguration::default()
+        };
+
         configuration
     }
 }
