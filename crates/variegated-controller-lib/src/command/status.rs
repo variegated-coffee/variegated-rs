@@ -7,6 +7,14 @@
 
 use embassy_time::Instant;
 use heapless::index_map::FnvIndexMap;
+// Supplies `powf` to `pump_flow_rate` on the embedded target, where there is no `std` and `f32`
+// carries no inherent one. A host test build pulls `std` into the graph -- through this crate's
+// own `std` feature and its dev-dependencies -- and `std`'s inherent `f32::powf` then wins method
+// resolution, so the trait reads as unused there and only there. Deleting it on that advice takes
+// both firmwares with it while leaving `cargo test-aarch64` green, which is the wrong way round
+// to find out.
+#[allow(unused_imports)]
+use num_traits::Float;
 use variegated_controller_types::{
     CommsStatus, PeripheralId, RoutineExecutionStatus, WirelessConnectionStatus,
 };
@@ -77,26 +85,70 @@ pub fn extraction_rate(
 /// What the pump is delivering, modelled from how fast it is turning and what it is pushing
 /// against.
 ///
-/// A gear pump displaces a fixed volume per revolution, and leaks internally at a rate that
-/// grows with the pressure it is working against. Both constants were fitted to this machine:
-/// **0.241 mL per revolution** of displacement, and **0.719 mL/s per bar** of leakage. The rpm
-/// is divided by 60 because the tacho reports revolutions per *minute* and every flow in this
-/// codebase is mL/s.
+/// A gear pump displaces a fixed volume per revolution, and leaks back through its internal
+/// clearances at a rate set by the pressure it is working against. The rpm is divided by 60
+/// because the tacho reports revolutions per *minute* and every flow in this codebase is mL/s.
 ///
-/// This is a model, not a measurement -- which is the whole reason it is worth plotting against
-/// the flowmeter's reading rather than instead of it. The two agree at steady state and part
-/// company during a pressure ramp, and where they part is where the model is wrong.
+/// **The displacement is the manufacturer's, not a fitted number.** This machine runs a
+/// Fluid-o-Tech FG304, whose MG304 head has 4 mm gears and a nominal 0.3 mL/rev. An earlier
+/// version of this model used 0.241 -- 80% of that, i.e. a figure with slip already baked in --
+/// so the leakage term then subtracted slip a second time, and the model read low at every
+/// pressure above about 6 bar. At the 9-bar plateau it reported 0.33 mL/s where the flowmeter
+/// downstream of the OPV read 0.83, which a pump model cannot do.
 ///
-/// **Clamped at zero because the model is unphysical below it.** Subtracting a leakage term
-/// that depends only on pressure means a pressurised line with a stopped pump computes to
-/// roughly -6.5 mL/s at 9 bar, and a gear pump cannot flow backwards: the check valve is what
-/// the model does not have. Reporting the negative number would put a trace below the axis on
-/// every shot during the pressure hold, describing an event that did not happen.
+/// **The leakage is sublinear in pressure.** `P^0.65`, fitted across 137 quasi-steady windows
+/// from six recorded shots spanning 1-9 bar and 490-3030 rpm. A linear term fits the same data
+/// four times worse. The fit is against the water counter, never the flowmeter's *rate*: the
+/// counter is a raw pulse total, where the rate carries a 900 ms boxcar in firmware and a centred
+/// mean in the viewer, and regressing against it inflates this coefficient by about 17%.
+///
+/// The structure is measured rather than assumed. Across a 3.2x speed range at a constant
+/// ~1.1 bar the implied leak holds at 1.81 mL/s while displacement swings from 2.46 to
+/// 7.92 mL/s, so the loss is pressure-driven and not speed-driven.
+///
+/// **These constants are the GS3's.** The Silvia runs the same FG304 but leaks materially more
+/// at the same pressure, so another machine -- or this one after a rebuild -- needs a re-fit
+/// rather than a re-use. They are brew-temperature constants: clearance leak scales roughly with
+/// 1/viscosity, and water at 93 °C is some 2.7x thinner than the 20 °C the datasheet's curves
+/// assume, which is also why the pump never reaches 0.3 mL/rev in service.
+///
+/// **On this machine the flowmeter does not measure this quantity.** The OPV sits between the
+/// pump and the meter, so `input_flow_rate` is what the pump delivered *minus* whatever the valve
+/// bled off. The two are supposed to diverge under pressure and the gap is the bleed. Reading
+/// them as though they ought to converge is what made the previous constants look closer to right
+/// than they were.
+///
+/// **Clamped at zero because the model is unphysical below it.** A pressurised line with a
+/// stopped pump computes to roughly -7.6 mL/s at 9 bar, and a gear pump cannot flow backwards:
+/// the check valve is what the model does not have. Reporting the negative number would put a
+/// trace below the axis on every shot during the pressure hold, describing an event that did not
+/// happen.
+///
+/// The *pressure* is clamped before the exponent, which matters more than it looks. The group's
+/// transducer is mapped by a bare `linear_range_mapping(0.5, 4.5, ...)` with no clamp of its own,
+/// so anything under 0.5 V -- a cold boot, an unplugged sensor -- arrives here negative, and a
+/// fractional power of a negative base is NaN.
 pub fn pump_flow_rate(pump_rpm: Option<f32>, pressure: Option<f32>) -> Option<f32> {
     let rpm = pump_rpm?;
     let pressure = pressure?;
-    Some((0.241 * rpm / 60.0 - 0.719 * pressure).max(0.0))
+
+    let displaced = PUMP_DISPLACEMENT_ML_PER_REV * rpm / 60.0;
+    let leaked =
+        PUMP_LEAKAGE_COEFFICIENT * pressure.max(0.0).powf(PUMP_LEAKAGE_PRESSURE_EXPONENT);
+
+    Some((displaced - leaked).max(0.0))
 }
+
+/// Millilitres displaced per revolution: the FG304's MG304 head, 4 mm gears, taken from the
+/// manufacturer's model-number matrix rather than from a fit.
+const PUMP_DISPLACEMENT_ML_PER_REV: f32 = 0.300;
+
+/// Internal leakage at one bar, mL/s, scaled by pressure raised to the exponent below.
+const PUMP_LEAKAGE_COEFFICIENT: f32 = 1.81;
+
+/// Leakage grows sublinearly with pressure -- transitional rather than laminar flow through the
+/// clearances. Fitted; 1.0 fits the same recorded shots four times worse.
+const PUMP_LEAKAGE_PRESSURE_EXPONENT: f32 = 0.65;
 
 /// Project a running routine into the status the interfaces read.
 ///
@@ -165,16 +217,68 @@ mod tests {
 
     /// A normal operating point: 1500 rpm against 6 bar.
     ///
-    /// 0.241 * 1500/60 = 6.025, less 0.719 * 6 = 4.314, is 1.711.
+    /// 0.300 * 1500/60 = 7.5, less 1.81 * 6^0.65 = 5.800, is 1.700.
+    ///
+    /// Note how little this moved -- the previous constants gave 1.711 here. Six bar is very
+    /// nearly where the old model happened to be right, which is why this test went on passing
+    /// while the model was wrong everywhere else. The two tests below are the ones with teeth.
     #[test]
     fn pump_flow_rate_models_a_normal_point() {
         let flow = pump_flow_rate(Some(1500.0), Some(6.0)).expect("both inputs present");
-        assert!((flow - 1.711).abs() < 1e-4, "got {flow}");
+        assert!((flow - 1.6997).abs() < 1e-3, "got {flow}");
+    }
+
+    /// Leakage grows *sublinearly* with pressure, which is the substance of this model.
+    ///
+    /// A linear leak would make the loss at 8 bar four times the loss at 2 bar. This one makes it
+    /// `4^0.65`, about 2.46. A revert to the linear form, a mistyped exponent and a sign error all
+    /// land outside that, and none of them would disturb the point test above.
+    #[test]
+    fn pump_flow_rate_leakage_grows_sublinearly_with_pressure() {
+        // Fast enough that nothing clamps at either pressure.
+        let dry = pump_flow_rate(Some(3000.0), Some(0.0)).expect("both inputs present");
+        let at_two = pump_flow_rate(Some(3000.0), Some(2.0)).expect("both inputs present");
+        let at_eight = pump_flow_rate(Some(3000.0), Some(8.0)).expect("both inputs present");
+
+        let ratio = (dry - at_eight) / (dry - at_two);
+        assert!((ratio - 2.462).abs() < 0.01, "got {ratio}");
+        assert!(ratio < 4.0, "a linear leak would give 4.0, got {ratio}");
+    }
+
+    /// The model must never read below a flowmeter sitting downstream of the OPV, because the
+    /// valve can only take flow away between the two.
+    ///
+    /// Both points are measured, from the 2026-09-13 12:18 shot and the group flush ninety
+    /// seconds after it. The previous constants failed both -- 0.33 against a meter reading 0.83,
+    /// and 6.10 against 7.52 -- and that impossibility is what first showed they were wrong.
+    #[test]
+    fn pump_flow_rate_never_reads_below_a_post_opv_meter() {
+        let plateau = pump_flow_rate(Some(1689.0), Some(8.98)).expect("both inputs present");
+        assert!(plateau >= 0.83, "9-bar plateau: got {plateau}, meter read 0.83");
+
+        let flush = pump_flow_rate(Some(3032.0), Some(8.46)).expect("both inputs present");
+        assert!(flush >= 7.52, "group flush: got {flush}, meter read 7.52");
+    }
+
+    /// A negative pressure reading must not produce NaN.
+    ///
+    /// The group's transducer is a bare `linear_range_mapping(0.5, 4.5, ...)` with no clamp, so a
+    /// cold boot or an unplugged sensor arrives here below zero. A fractional power of a negative
+    /// base is NaN, and it would cross the debug wire, the inter-processor link and the shot log
+    /// before anyone noticed. Clamping the *input* is what prevents that; relying on
+    /// `f32::max(NaN, 0.0)` would work today and break the first time someone rewrites the outer
+    /// clamp as a comparison.
+    #[test]
+    fn pump_flow_rate_survives_a_negative_pressure_reading() {
+        let flow = pump_flow_rate(Some(1500.0), Some(-0.05)).expect("both inputs present");
+        assert!(!flow.is_nan(), "got {flow}");
+        // Treated as no back-pressure, so the full displacement comes through.
+        assert!((flow - 7.5).abs() < 1e-3, "got {flow}");
     }
 
     /// A pressurised line with the pump stopped clamps to zero rather than flowing backwards.
     ///
-    /// The unclamped model says -6.471 mL/s here, which is the case the clamp exists for.
+    /// The unclamped model says -7.55 mL/s here, which is the case the clamp exists for.
     #[test]
     fn pump_flow_rate_clamps_a_stopped_pump_to_zero() {
         assert_eq!(pump_flow_rate(Some(0.0), Some(9.0)), Some(0.0));

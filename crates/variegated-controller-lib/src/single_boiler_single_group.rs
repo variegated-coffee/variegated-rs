@@ -1160,9 +1160,11 @@ impl<
             pump_output: pump_output.clone(),
             control_state: self.configuration.ephemeral.group_brew_control_state,
             previous_brew: self.previous_brew.map(|info| info.into()),
-            // `None` on every machine this controller currently runs, since no
-            // single-boiler firmware passes a tacho receiver. Routed through the getter
-            // rather than hardcoded so wiring one is a firmware-only change.
+            // Real on the Silvia since `04ece3f`, which passed its tacho receiver in. This
+            // comment used to say no single-boiler firmware passed one, and stayed that way
+            // for a while after one did -- routing it through the getter is what let the
+            // firmware change land without touching this file, and also what let the comment
+            // go stale unnoticed.
             pump_rpm: self.group.get_pump_rpm(),
             // The resolved setpoint -- see the dual-boiler controller's copy for why this is
             // remembered by `update_pump` rather than recomputed here as `pump_pid.setpoint`.
@@ -1171,9 +1173,13 @@ impl<
             brew_control_target: self.last_brew_target,
             // Set by `update_pump`, which is the only place that knows whether the limit won.
             brew_limit: self.last_brew_limit,
-            // `None` on every machine this controller currently runs, for the same reason
-            // `pump_rpm` above is: the model needs a tacho, and no single-boiler firmware
-            // passes one. Wiring a tacho makes this start reporting with no change here.
+            // **Reporting a number fitted to a different machine.** Since `04ece3f` the Silvia
+            // passes a tacho, so this stopped being `None` -- but the two constants in
+            // `pump_flow_rate` are the GS3's, and the Silvia's pump leaks materially more at the
+            // same pressure despite being the same FG304. Measured against its own flow meter
+            // it delivers roughly a third of the GS3's effective displacement at 8 bar, so what
+            // this publishes for the Silvia is wrong by a wide margin, in the optimistic
+            // direction. Fixing it means fitting that machine's own leakage, not reusing this.
             pump_flow_rate: command::status::pump_flow_rate(
                 self.group.get_pump_rpm(),
                 self.group.get_pressure(),
