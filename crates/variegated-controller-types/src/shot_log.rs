@@ -1142,9 +1142,14 @@ pub struct GroupSample {
     pub pump_flow_rate: Option<FlowRateType>,
     /// Input flow with the flowmeter and the pump model fused into one estimate.
     ///
-    /// **`Some(0.0)` in every file written today.** Sensor fusion is not implemented yet; the
-    /// field is here so that implementing it is not a second format change. See the version 11
-    /// entry on [`SHOT_LOG_FORMAT_VERSION`] for the reasoning.
+    /// **Real in files written by a machine with a tacho.** The pump model carries the estimate
+    /// between flowmeter pulses and the meter's exact cumulative count corrects it, so this
+    /// leads [`Self::input_flow_rate`] by the ~450 ms of group delay a 900 ms trailing boxcar
+    /// costs. Where the two part company on a ramp, this is the one that moved on time.
+    ///
+    /// **`None` means no estimate, never no flow** -- absent rpm, absent pressure, or a meter
+    /// gone silent while the model insists water is moving. [`Self::input_flow_rate`] cannot say
+    /// that: it records a literal `0.0` when it cannot measure.
     ///
     /// Appended, with the same positional caveat as [`Self::pump_flow_rate`].
     pub fused_input_flow_rate: Option<FlowRateType>,
@@ -1154,7 +1159,9 @@ pub struct GroupSample {
     /// [`Self::fused_input_flow_rate`]: this one may draw on the scale and the output
     /// flowmeter as well as the input side.
     ///
-    /// **`Some(0.0)` in every file written today**, for the same reason as the field above.
+    /// **`Some(0.0)` in every file written today, and now the only one of the pair that is.**
+    /// The field above became real without this one, so the two are no longer symmetrical and
+    /// anything reading them as a pair will take this live zero for a measurement.
     ///
     /// Appended, with the same positional caveat as [`Self::pump_flow_rate`].
     pub fused_universal_flow_rate: Option<FlowRateType>,

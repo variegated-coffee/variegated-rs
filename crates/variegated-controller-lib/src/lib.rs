@@ -60,6 +60,10 @@ pub mod schedule;
 pub mod external_sensor_dispatcher;
 mod shot_log;
 pub mod shot_state;
+// Ungated for the same reason `shot_state` is, and it is the same reason twice: this is a
+// threshold policy that can only be justified by replaying it against recorded shots, and a
+// module inside the `hardware`-gated controllers could not be run on a host at all.
+pub mod flow_estimator;
 // Ungated, unlike `shot_log_storage` below, because the controllers name these types in
 // their signatures and the controllers compile in every configuration. See the module's
 // own docs.
@@ -68,6 +72,7 @@ pub mod shot_log_query;
 pub use shot_log::{ShotLogger, ShotLoggerConfig};
 pub use shot_log_query::{ShotLogQuery, ShotLogReply};
 pub use shot_state::{ShotStateInputs, ShotStateTracker};
+pub use flow_estimator::{FlowEstimator, FlowEstimatorInputs};
 
 #[cfg(feature = "sd-card-storage")]
 pub mod sd_card;

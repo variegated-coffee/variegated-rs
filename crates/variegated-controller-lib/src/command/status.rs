@@ -112,11 +112,21 @@ pub fn extraction_rate(
 /// 1/viscosity, and water at 93 °C is some 2.7x thinner than the 20 °C the datasheet's curves
 /// assume, which is also why the pump never reaches 0.3 mL/rev in service.
 ///
-/// **On this machine the flowmeter does not measure this quantity.** The OPV sits between the
-/// pump and the meter, so `input_flow_rate` is what the pump delivered *minus* whatever the valve
-/// bled off. The two are supposed to diverge under pressure and the gap is the bleed. Reading
-/// them as though they ought to converge is what made the previous constants look closer to right
-/// than they were.
+/// **What this predicts is flow into the group, not pump output.** An earlier version of this
+/// comment claimed the opposite -- that the OPV sits between the pump and the meter, so the two
+/// are supposed to diverge and the gap is the bleed. That does not survive the way the constants
+/// were actually derived: they were fitted against this machine's own flowmeter, so the leakage
+/// term absorbs pump clearance leak and whatever the valve bleeds off, together, and the result
+/// predicts the quantity the meter measures.
+///
+/// The recorded shots say so directly. On `v2hfh1e26wta5jvehdwfaxp8g8` the counter's own slope
+/// during the fill is 5.74 mL/s against a model of 5.54 -- the model **low** -- and at the plateau
+/// 0.755 against 0.818, the model **high**. A bleed between pump and meter would put the model
+/// consistently and largely *above* the meter. It does not.
+///
+/// The practical consequence is that this and `input_flow_rate` are two estimates of one
+/// quantity, which is what makes fusing them in `flow_estimator` a like-for-like correction
+/// rather than one that would have to model the bleed.
 ///
 /// **Clamped at zero because the model is unphysical below it.** A pressurised line with a
 /// stopped pump computes to roughly -7.6 mL/s at 9 bar, and a gear pump cannot flow backwards:
@@ -245,19 +255,31 @@ mod tests {
         assert!(ratio < 4.0, "a linear leak would give 4.0, got {ratio}");
     }
 
-    /// The model must never read below a flowmeter sitting downstream of the OPV, because the
-    /// valve can only take flow away between the two.
+    /// The model stays within 15% of the flowmeter at two measured operating points.
     ///
     /// Both points are measured, from the 2026-09-13 12:18 shot and the group flush ninety
-    /// seconds after it. The previous constants failed both -- 0.33 against a meter reading 0.83,
-    /// and 6.10 against 7.52 -- and that impossibility is what first showed they were wrong.
+    /// seconds after it. The previous constants missed by -60% and -19% there, which is what
+    /// first showed they were wrong.
+    ///
+    /// **A band, not a one-sided bound.** This test used to assert `model >= meter`, on the
+    /// reasoning that an OPV between the pump and the meter can only remove flow. That reasoning
+    /// is wrong -- see the note on [`pump_flow_rate`] -- and the direction is not guaranteed: the
+    /// model runs about 4% *below* the counter during a fill and about 8% above at a plateau. An
+    /// honest re-fit could land either side of the meter at either point, and should not fail for
+    /// it. What would still be a regression is missing by a lot, which is what this catches.
     #[test]
-    fn pump_flow_rate_never_reads_below_a_post_opv_meter() {
-        let plateau = pump_flow_rate(Some(1689.0), Some(8.98)).expect("both inputs present");
-        assert!(plateau >= 0.83, "9-bar plateau: got {plateau}, meter read 0.83");
-
-        let flush = pump_flow_rate(Some(3032.0), Some(8.46)).expect("both inputs present");
-        assert!(flush >= 7.52, "group flush: got {flush}, meter read 7.52");
+    fn pump_flow_rate_stays_close_to_the_flowmeter() {
+        for (rpm, pressure, metered, label) in [
+            (1689.0, 8.98, 0.83, "9-bar plateau"),
+            (3032.0, 8.46, 7.52, "group flush"),
+        ] {
+            let modelled = pump_flow_rate(Some(rpm), Some(pressure)).expect("both inputs present");
+            let ratio = modelled / metered;
+            assert!(
+                (0.85..=1.15).contains(&ratio),
+                "{label}: modelled {modelled}, meter read {metered}, ratio {ratio}"
+            );
+        }
     }
 
     /// A negative pressure reading must not produce NaN.

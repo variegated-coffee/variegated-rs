@@ -15,7 +15,7 @@ use heapless::index_map::FnvIndexMap;
 use movavg::MovAvg;
 use variegated_control_algorithm::pid::{PidCtrl, PidIn, PidOut};
 use variegated_hal::{Boiler, Group, Tank, PeripheralRegistry};
-use variegated_controller_types::{BoilerControlMode, BoilerControlState, BoilerIndex, BoilerStatus, BrewStatus, CommsStatus, Configuration, DutyCycleType, GroupIndex, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, GroupBrewControlState, PidParameters, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, MachineMode, Output, PumpOutput, SteamWandIndex, ValveOpenType, WaterTapIndex, WaterDispersalPumpStrategy, RoutineIndex, SingleBoilerSingleGroupControllerState, Status, MachineDefinition, TankStatus, WaterLevelType, RoutineParameters, OutputVolumeType, StorageCommand};
+use variegated_controller_types::{BoilerControlMode, BoilerControlState, BoilerIndex, BoilerStatus, BrewStatus, CommsStatus, Configuration, DutyCycleType, FlowRateType, GroupIndex, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, GroupBrewControlState, PidParameters, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, MachineMode, Output, PumpOutput, SteamWandIndex, ValveOpenType, WaterTapIndex, WaterDispersalPumpStrategy, RoutineIndex, SingleBoilerSingleGroupControllerState, Status, MachineDefinition, TankStatus, WaterLevelType, RoutineParameters, OutputVolumeType, StorageCommand};
 use crate::command;
 use crate::command::pump::{PumpLoopContext, PumpQuantity};
 use crate::command::MachineCommandContext;
@@ -166,6 +166,19 @@ pub struct SingleBoilerSingleGroupController<
     /// stops at `Saturation`. See `crate::shot_state` for why a missing signal removes a
     /// transition rather than defaulting to a number.
     shot_state: crate::ShotStateTracker,
+
+    /// Input flow estimated from the pump model and corrected against the flowmeter's exact
+    /// cumulative count, rather than differenced out of it. See the dual-boiler twin.
+    ///
+    /// **Biased on this machine until its own constants are fitted.** `pump_flow_rate`'s
+    /// displacement and leakage are the GS3's, and this pump leaks materially more at the same
+    /// pressure. The estimator's adaptive gain absorbs a good deal of that, but the correction
+    /// is bounded, so treat the number here as provisional rather than as the GS3's is.
+    input_flow_estimator: crate::FlowEstimator,
+    /// What the estimator said on the last pass, for `send_status` to publish. `None` is "no
+    /// estimate", never "no flow".
+    last_fused_input_flow_rate: Option<FlowRateType>,
+
     comms_status: Option<CommsStatus>,
     comms_status_received_instant: Option<Instant>,
     peripheral_registry: &'a PeripheralRegistry<'a>,
@@ -370,6 +383,8 @@ impl<
             previous_brew: None,
             curve_start_time: None,
             shot_state: crate::ShotStateTracker::new(),
+            input_flow_estimator: crate::FlowEstimator::new(),
+            last_fused_input_flow_rate: None,
             comms_status: None,
             comms_status_received_instant: None,
             peripheral_registry,
@@ -693,6 +708,22 @@ impl<
 
             let boiler_pid_out = self.update_boiler(actual_boiler_control_target, delta_t).await;
             let pump_pid_out = self.update_pump(actual_pump_control_target, delta_t).await;
+
+            // Estimate input flow before the shot state is updated, so both look at one tick's
+            // readings. The counter's cumulative total is read here rather than its rate: the
+            // total is exact and lag-free, and the rate is the boxcar this exists to get ahead
+            // of.
+            let volume_reading = self.group.get_input_volume_reading();
+            self.last_fused_input_flow_rate = self.input_flow_estimator.update(
+                next_pid_update.as_millis(),
+                crate::FlowEstimatorInputs {
+                    pump_rpm: self.group.get_pump_rpm(),
+                    pressure: self.group.get_pressure(),
+                    input_pulses: volume_reading.as_ref().map(|reading| reading.raw),
+                    input_volume: volume_reading.map(|reading| reading.transformed),
+                    brewing: self.state == SingleBoilerSingleGroupControllerState::Brewing,
+                },
+            );
 
             self.update_shot_state();
 
@@ -1184,10 +1215,19 @@ impl<
                 self.group.get_pump_rpm(),
                 self.group.get_pressure(),
             ),
-            // Placeholders until sensor fusion lands. `Some(0.0)` rather than `None` so a
-            // build that computes fusion and currently says zero stays distinguishable from a
-            // build that predates the field. See the version 11 entry in `shot_log.rs`.
-            fused_input_flow_rate: Some(0.0),
+            // The model and the flowmeter fused -- see `flow_estimator`. Leads
+            // `input_flow_rate` by the group delay of its trailing boxcar, and `None` here is
+            // "no estimate" rather than "no flow".
+            //
+            // Carries the same caveat as `pump_flow_rate` above, for the same reason: the model
+            // underneath it is fitted to the GS3. The estimator's gain absorbs part of that
+            // against this machine's own meter, but the correction is bounded, so this is
+            // provisional here in a way it is not on the GS3.
+            fused_input_flow_rate: self.last_fused_input_flow_rate,
+            // Still a placeholder, and now the only one of the pair that is -- the two are no
+            // longer symmetrical, and anything reading them together will take this live zero
+            // for a measurement. `Some(0.0)` rather than `None` so a build that computes fusion
+            // and currently says zero stays distinguishable from one that predates the field.
             fused_universal_flow_rate: Some(0.0),
         };
 

@@ -526,9 +526,18 @@ pub struct GroupStatus {
     pub pump_flow_rate: Option<FlowRateType>,
     /// Input flow with the flowmeter and the pump model fused into one estimate.
     ///
-    /// **`Some(0.0)` on every machine today.** Sensor fusion is not implemented; this field
-    /// exists now so that landing it later is not another format change. See the shot log's
-    /// version 11 entry for why the plumbing was paid for up front.
+    /// **Live on any machine with a tacho**, computed by `flow_estimator`: the pump model
+    /// carries the estimate between pulses and the flowmeter's exact cumulative count corrects
+    /// it, so this leads [`Self::input_flow_rate`] by the ~450 ms of group delay that a 900 ms
+    /// trailing boxcar costs, without inheriting the model's bias.
+    ///
+    /// **`None` means no estimate, never no flow.** Absent rpm, absent pressure, or a meter
+    /// that has gone silent while the model insists water is moving all read as `None`. That is
+    /// the distinction [`Self::input_flow_rate`] cannot make -- it publishes a literal `0.0`
+    /// when it cannot measure, which reads downstream as a stopped pump.
+    ///
+    /// Not yet the pump PID's process variable. That is a separate change, and it wants the
+    /// flow gains looked at, since they were tuned against a signal carrying the delay.
     ///
     /// **Appended.** postcard is positional and `Status` crosses both the inter-processor
     /// UART and the debug wire.
@@ -539,7 +548,12 @@ pub struct GroupStatus {
     /// [`Self::fused_input_flow_rate`]: this one is free to draw on the scale and the output
     /// flowmeter as well as the input side.
     ///
-    /// **`Some(0.0)` on every machine today**, for the same reason as the field above.
+    /// **`Some(0.0)` on every machine today, and now the only one of the pair that is.** The
+    /// field above became real without this one; they are no longer symmetrical, and anything
+    /// that reads them as a pair will take this live zero for a measurement. It stays zero
+    /// rather than becoming `None` for the original reason -- on a mixed fleet, "this build
+    /// computes fusion and it currently says zero" and "this build predates fusion" are
+    /// different statements, and only the first is recoverable from a present-but-zero field.
     ///
     /// **Appended.** postcard is positional and `Status` crosses both the inter-processor
     /// UART and the debug wire.

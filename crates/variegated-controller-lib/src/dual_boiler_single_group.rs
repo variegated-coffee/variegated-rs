@@ -20,7 +20,7 @@ use variegated_hal::{Boiler, Group, WaterTap, Tank, PeripheralRegistry};
 #[cfg(feature = "pwm-steam-valve")]
 use variegated_hal::SteamWand;
 use variegated_hal::machine_mechanism::dual_boiler_mechanism::DualBoilerFillMechanism;
-use variegated_controller_types::{BoilerControlMode, BoilerIndex, BoilerStatus, SteamWandIndex, ValveOpenType, WaterTapIndex, BrewStatus, CommsStatus, Configuration, DutyCycleType, FillConfiguration, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, PidParameters, GroupIndex, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, Output, PumpOutput, RoutineIndex, Status, StorageCommand, WaterLevelType, WaterDispersalPumpStrategy, WaterTapStatus, TankStatus, RoutineParameters, MachineMode, OutputVolumeType};
+use variegated_controller_types::{BoilerControlMode, BoilerIndex, BoilerStatus, SteamWandIndex, ValveOpenType, WaterTapIndex, BrewStatus, CommsStatus, Configuration, DutyCycleType, FillConfiguration, FlowRateType, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, PidParameters, GroupIndex, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, Output, PumpOutput, RoutineIndex, Status, StorageCommand, WaterLevelType, WaterDispersalPumpStrategy, WaterTapStatus, TankStatus, RoutineParameters, MachineMode, OutputVolumeType};
 use variegated_controller_types::MachineDefinition;
 // `ValveOpenType` is imported unconditionally above: the shared dispatcher names it in
 // `set_steam_valve_openness`, which exists in every build even on a machine whose steam
@@ -326,6 +326,19 @@ pub struct DualBoilerSingleGroupController<
     shot_state: crate::ShotStateTracker,
     input_volume_at_first_drop: Option<InputVolumeType>,
 
+    /// Input flow estimated from the pump model and corrected against the flowmeter's exact
+    /// cumulative count, rather than differenced out of it.
+    ///
+    /// Out here for the same reason `shot_state` is, and it is the same reason twice: its
+    /// constants are only defensible if they can be replayed against recorded shots, and this
+    /// crate cannot be built for a host.
+    input_flow_estimator: crate::FlowEstimator,
+    /// What the estimator said on the last pass, for `send_status` to publish.
+    ///
+    /// Remembered rather than recomputed there, so the value on the wire is the one the loop
+    /// actually saw this tick. `None` is "no estimate", never "no flow".
+    last_fused_input_flow_rate: Option<FlowRateType>,
+
     /// Whether the currently open shot log was opened by `start_brewing` rather than by a
     /// routine. Only that kind is closed by `stop_brewing`; see `finish_manual_shot_log`.
     manual_shot_active: bool,
@@ -544,6 +557,8 @@ impl<
             // Shot state tracking initialization
             shot_state: crate::ShotStateTracker::new(),
             input_volume_at_first_drop: None,
+            input_flow_estimator: crate::FlowEstimator::new(),
+            last_fused_input_flow_rate: None,
             manual_shot_active: false,
             pending_settle: None,
             settle_input_volume_at_first_drop: None,
@@ -875,6 +890,22 @@ impl<
 
             // Update filling logic
             self.update_service_boiler_filling().await;
+
+            // Estimate input flow before the shot state is updated, so both look at one tick's
+            // readings. The counter's cumulative total is read here rather than its rate: the
+            // total is exact and lag-free, and the rate is the 900 ms boxcar this exists to
+            // get ahead of.
+            let volume_reading = self.group.get_input_volume_reading();
+            self.last_fused_input_flow_rate = self.input_flow_estimator.update(
+                next_pid_update.as_millis(),
+                crate::FlowEstimatorInputs {
+                    pump_rpm: self.group.get_pump_rpm(),
+                    pressure: self.group.get_pressure(),
+                    input_pulses: volume_reading.as_ref().map(|reading| reading.raw),
+                    input_volume: volume_reading.map(|reading| reading.transformed),
+                    brewing: self.group_brewing,
+                },
+            );
 
             // Update shot state tracking
             self.update_shot_state();
@@ -1477,10 +1508,19 @@ impl<
                 self.group.get_pump_rpm(),
                 self.group.get_pressure(),
             ),
-            // Placeholders until sensor fusion lands. `Some(0.0)` rather than `None` so a
-            // build that computes fusion and currently says zero stays distinguishable from a
-            // build that predates the field. See the version 11 entry in `shot_log.rs`.
-            fused_input_flow_rate: Some(0.0),
+            // The model and the flowmeter fused: the model carries it between pulses, the
+            // meter's exact count corrects it. Leads `input_flow_rate` by the ~450 ms a 900 ms
+            // trailing boxcar costs. `None` here is "no estimate" and not "no flow" -- see
+            // `flow_estimator` for why that distinction is the point.
+            //
+            // Nothing reads it yet. The pump PID and the limit loop still take
+            // `input_flow_rate`, deliberately: moving them is a behaviour change that wants the
+            // flow gains revisited, since they were tuned against the delayed signal.
+            fused_input_flow_rate: self.last_fused_input_flow_rate,
+            // Still a placeholder, and now the only one of the pair that is -- so the two are no
+            // longer symmetrical. `Some(0.0)` rather than `None` so a build that computes
+            // fusion and currently says zero stays distinguishable from one that predates the
+            // field. See the version 11 entry in `shot_log.rs`.
             fused_universal_flow_rate: Some(0.0),
         };
 
