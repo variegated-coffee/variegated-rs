@@ -378,36 +378,65 @@ impl Default for DualBoilerSingleGroupPersistentConfiguration {
         };
         // # Where the flow gains come from
         //
-        // Derived from the pressure loop above rather than tuned, by holding the
-        // dimensionless loop gain equal across the two: `kp * dProcess/dDuty`. Shot logs put
-        // the pressure loop at 20.4 * 0.0611 = 1.25, and the group flow meter's process gain
-        // at 0.0275 (ml/s) per duty point, which would match at kp = 45. That is derated to
-        // 25 because flow is measured fresh every loop iteration where pressure is stale for
-        // two, so the same static loop gain acts about twice as often -- and because flow is
-        // the noisier signal of the two.
+        // Re-measured after the previous values oscillated. Shot
+        // `tf6khdd10s6q9hwbceg7w9ty54` ran this loop at kp 25 and it diverged rather than
+        // settled: peak output climbed 70 -> 83 -> 95 -> 125 over ten cycles while the
+        // troughs reached zero duty, at a period of 0.85-0.95 s. The ceiling was not the
+        // actuator -- with the estimate driven to zero the largest available error is the
+        // setpoint itself, so p tops out at kp * setpoint and the loop runs out of error
+        // rather than travel.
         //
-        // `Ti = kp/ki` stays at the pressure loop's 2.0 s. It describes the pump and puck,
-        // which are the same plant whichever quantity is being measured, so kp and ki scale
-        // together.
+        // The process gain comes from the open-loop duty staircase at the end of that same
+        // shot: 30% to 45% duty moved flow from 3.0 to 4.5 ml/s, so 0.039 (ml/s) per duty
+        // point. At kp 25 that is a loop gain of 0.98 -- unity before any phase lag is
+        // counted, and the pump's own 0.3-0.5 s spin-up supplies plenty. 8.0 puts it at 0.31,
+        // a gain margin of about three. The figure this comment used to carry was 0.0275;
+        // the larger number is from a no-puck flush, the low-resistance extreme, and that is
+        // the one stability has to hold against.
+        //
+        // **The old value was not wrong when it was written -- the plant changed underneath
+        // it.** The derating argument here used to be that flow "is measured fresh every loop
+        // iteration where pressure is stale for two". That describes publication cadence and
+        // was blind to the meter's 900 ms boxcar, which carried ~450 ms of group delay and,
+        // more to the point, has near-zero gain at its own window period: a ~1 Hz resonance
+        // was invisible to the controller regulating against it. Moving the process variable
+        // to [`crate::FlowEstimator`] removed that filter and exposed the resonance, and this
+        // retune is what that costs.
+        //
+        // `Ti = kp/ki` stays at 2.0 s, so ki moves with kp. Deliberately, rather than by
+        // inheritance: at the observed 0.9 s period the integral contributes
+        // `arctan(1/(w*Ti))`, about 4 degrees of phase lag. Shortening it the way
+        // Ziegler-Nichols would suggest costs roughly 12 degrees and buys nothing here,
+        // because what destabilised this loop is proportional gain against pump lag, not
+        // integral phase. The integral was never the problem: it stayed between 49 and 66
+        // against a clamp of 204 and never saturated.
         //
         // **Symmetric, unlike pressure.** The pump is positive-displacement: cut the duty
         // and flow falls immediately, with nothing stored to bleed off. The asymmetry above
         // exists for a problem flow does not have.
+        //
+        // Measured with no puck, at 0.1-1.9 bar. A basket raises the leak term and should not
+        // raise the process gain, so these should hold with coffee in it -- but that is an
+        // expectation and has not been measured.
         let pump_flow_rate_params = PidParameters {
-            kp: PidTerm::new(25.0, PidLimits::default()),
-            ki: PidTerm::new(0.0125, PidLimits::new_with_limits(-26.0, 204.0).unwrap()),
+            kp: PidTerm::new(8.0, PidLimits::default()),
+            ki: PidTerm::new(0.004, PidLimits::new_with_limits(-26.0, 204.0).unwrap()),
             kd: PidTerm::new(0.0, PidLimits::new_with_limits(-26.0, 26.0).unwrap())
         };
-        // Roughly half the group-flow gain, with `Ti` at twice the length.
+        // `Ti` at twice the group-flow loop's length, and a gain left where it was when that
+        // loop's came down -- so this is now the larger of the two, where it used to be
+        // roughly half. It has not been re-measured, and nothing has been seen to be wrong
+        // with it; the shot that forced the group-flow retune never ran this mode.
         //
-        // Not because the process gain differs -- measured, the two are the same to within
-        // the shot-to-shot spread -- but because of *where the measurement sits*. The output
-        // loop closes around strictly more plant: the puck, the drop transit and the scale's
-        // own filtering are all inside it and outside the group-flow loop. Fluctuations in
-        // group flow produce essentially no correlated response in scale-derived flow at any
-        // lag, which is a path with almost no high-frequency transfer -- push it hard and the
-        // actuator moves, the measurement does not answer, and the accumulated correction
-        // arrives all at once. The long `Ti` is the more important half of this.
+        // Its length is not because the process gain differs -- measured, the two are the
+        // same to within the shot-to-shot spread -- but because of *where the measurement
+        // sits*. The output loop closes around strictly more plant: the puck, the drop
+        // transit and the scale's own filtering are all inside it and outside the group-flow
+        // loop. Fluctuations in group flow produce essentially no correlated response in
+        // scale-derived flow at any lag, which is a path with almost no high-frequency
+        // transfer -- push it hard and the actuator moves, the measurement does not answer,
+        // and the accumulated correction arrives all at once. The long `Ti` is the more
+        // important half of this.
         let pump_output_flow_rate_params = PidParameters {
             kp: PidTerm::new(12.0, PidLimits::default()),
             ki: PidTerm::new(0.003, PidLimits::new_with_limits(-26.0, 204.0).unwrap()),
