@@ -5,6 +5,7 @@ import {
   Configuration,
   PidParameters,
   PumpConfiguration,
+  TankConfiguration,
   BoilerControlMode,
   GroupBrewControlMode,
   ControlCurve,
@@ -18,6 +19,12 @@ import { GroupConfigurationDetail } from './GroupConfigurationDetail';
 import { WaterTapConfigurationDetail } from './WaterTapConfigurationDetail';
 import { SteamWandConfigurationDetail } from './SteamWandConfigurationDetail';
 import { TankConfigurationDetail } from './TankConfigurationDetail';
+import { MachineConfigurationDetail } from './MachineConfigurationDetail';
+import {
+  EmptyTankInterlockEditor,
+  EmptyTankInterlock,
+} from './EmptyTankInterlockEditor';
+import { TankConfigurationEditor } from './TankConfigurationEditor';
 import { PidParametersEditor } from './PidParametersEditor';
 import { KalmanFilterEditor } from './KalmanFilterEditor';
 import { PumpConfigurationEditor } from './PumpConfigurationEditor';
@@ -151,7 +158,9 @@ const ConfigurationPanelComponent = ({ configuration }: ConfigurationPanelProps)
           duty_cycle_curve: 'Duty Cycle Curve',
           boiler_control: 'Boiler Control',
           group_control: 'Group Control',
-          brew_actions: 'Brew Actions'
+          brew_actions: 'Brew Actions',
+          empty_tank_interlock: 'Empty Tank Interlock',
+          tank_thresholds: 'Level Thresholds'
         };
         parts.push(categoryNames[navigation.parameterCategory] || navigation.parameterCategory);
       }
@@ -195,7 +204,32 @@ const ConfigurationPanelComponent = ({ configuration }: ConfigurationPanelProps)
             border: `1px solid ${tokens.color.border}`,
           }}
         >
-          <h3 style={{ marginTop: 0, marginBottom: tokens.space.sm, fontSize: '1.1rem' }}>Machine</h3>
+          {/*
+            The heading carries the way in now. `EntityType` has always had a 'machine' member
+            and `renderLevel2` has a case for it, but nothing ever navigated there -- so the
+            machine-wide settings were a readout and nothing else, and the empty-tank interlock
+            had no surface in this browser at all.
+          */}
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              gap: tokens.space.sm,
+              flexWrap: 'wrap',
+              marginBottom: tokens.space.sm,
+            }}
+          >
+            <h3 style={{ margin: 0, fontSize: '1.1rem' }}>Machine</h3>
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => navigateToEntity('machine', 0)}
+              ariaLabel="Configure machine-wide settings"
+            >
+              Configure
+            </Button>
+          </div>
           {/* Was a `<label>` with nothing to label -- it pointed at no control, because
               this is a readout rather than a field. */}
           <div style={{ display: 'flex', alignItems: 'center', gap: tokens.space.sm, fontSize: '0.9rem' }}>
@@ -404,6 +438,21 @@ const ConfigurationPanelComponent = ({ configuration }: ConfigurationPanelProps)
         }
         break;
       }
+      // `EntityType` has carried 'machine' since this panel was written, but there was no case
+      // here and nothing that navigated to one -- so the machine-wide settings were visible
+      // only as a read-only badge on the dashboard, and none of them were editable at all.
+      case 'machine': {
+        entityName = 'Machine';
+        if (configuration) {
+          detailView = (
+            <MachineConfigurationDetail
+              configuration={configuration}
+              onNavigateToParameter={navigateToParameter}
+            />
+          );
+        }
+        break;
+      }
     }
 
     return (
@@ -449,6 +498,8 @@ const ConfigurationPanelComponent = ({ configuration }: ConfigurationPanelProps)
       | PumpConfiguration
       | ControlCurve
       | KalmanParameters
+      | TankConfiguration
+      | EmptyTankInterlock
       // The brew-action set, as the bitfield the firmware stores. The only editor here whose
       // whole value is a scalar, which is why it is the only `number` in this union.
       | number
@@ -525,6 +576,45 @@ const ConfigurationPanelComponent = ({ configuration }: ConfigurationPanelProps)
       if (navigation.parameterCategory === 'brew_actions' && navigation.entityKey !== null) {
         ws.setGroupBrewActions(navigation.entityKey, data as number);
         sent('Brew actions change');
+        return;
+      }
+
+      /*
+       * Two commands rather than one. The two switches are independent scalars on a struct
+       * that also carries settings no surface edits, so a whole-struct write would let this
+       * panel reset them by saying nothing about them.
+       */
+      if (navigation.parameterCategory === 'empty_tank_interlock') {
+        const interlock = data as EmptyTankInterlock;
+        ws.setPreventStartOnEmptyTank(interlock.preventStart);
+        ws.setAllowContinueOnEmptyTank(interlock.allowContinue);
+        sent('Empty tank interlock change');
+        return;
+      }
+
+      if (navigation.parameterCategory === 'tank_thresholds' && navigation.entityKey !== null) {
+        ws.setTankConfiguration(navigation.entityKey, data as TankConfiguration);
+        sent('Tank threshold change');
+        return;
+      }
+
+      /*
+       * The Kalman row on the tank detail screen navigated here and fell through to the
+       * refusal below, because nothing could send it -- there was no command that wrote a
+       * tank's configuration at all. `SetTankConfiguration` carries the whole struct, so it
+       * answers this one too.
+       */
+      if (navigation.parameterCategory === 'water_level_kalman' && navigation.entityType === 'tanks' && navigation.entityKey !== null) {
+        const tankConfig = configuration.tank_configurations.get(navigation.entityKey);
+        if (!tankConfig) {
+          refuse('This machine has no such tank.');
+          return;
+        }
+        ws.setTankConfiguration(navigation.entityKey, {
+          ...tankConfig,
+          water_level_sensor_kalman_parameters: data as KalmanParameters | null,
+        });
+        sent('Water level filter change');
         return;
       }
 
@@ -850,6 +940,35 @@ const ConfigurationPanelComponent = ({ configuration }: ConfigurationPanelProps)
               <KalmanFilterEditor
                 title="Water Level Kalman Filter"
                 parameters={entityConfig.water_level_sensor_kalman_parameters ?? null}
+                onSave={handleSaveWrapper}
+                onCancel={handleCancel}
+              />
+            );
+            break;
+          case 'tank_thresholds':
+            editor = (
+              <TankConfigurationEditor
+                configuration={entityConfig}
+                onSave={handleSaveWrapper}
+                onCancel={handleCancel}
+              />
+            );
+            break;
+        }
+        break;
+      }
+      // The machine is not an indexed entity, but it reaches here with key 0 from
+      // `navigateToEntity('machine', 0)` -- which is what gets it past the `entityKey === null`
+      // guard at the top without loosening a check every other editor depends on.
+      case 'machine': {
+        switch (navigation.parameterCategory) {
+          case 'empty_tank_interlock':
+            editor = (
+              <EmptyTankInterlockEditor
+                value={{
+                  preventStart: configuration.machine_config.prevent_start_on_empty_tank,
+                  allowContinue: configuration.machine_config.allow_continue_on_empty_tank,
+                }}
                 onSave={handleSaveWrapper}
                 onCancel={handleCancel}
               />
