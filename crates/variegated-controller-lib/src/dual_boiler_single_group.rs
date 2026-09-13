@@ -1159,6 +1159,31 @@ impl<
         )
     }
 
+    /// The flow the pump loops regulate: the fused estimate, falling back to the meter.
+    ///
+    /// `fused_input_flow_rate` leads `input_flow_rate` by the ~450 ms of group delay a 900 ms
+    /// trailing boxcar costs -- four and a half iterations of a 100 ms loop, spent entirely on
+    /// dead time. Measured on the first flashed shot, the fused estimate sits at zero lag
+    /// against the counter where the meter trails it by 0.51 s.
+    ///
+    /// **Both loops read this, and they must read the same one.** The main loop regulates a
+    /// setpoint and the limit loop holds a cap that can override it; a cap measuring a
+    /// different quantity from the setpoint it overrides is a defect that looks correct in
+    /// each loop examined alone, which is why `pump_limit.rs` carries the test it does. That
+    /// is also why this is an inherent method rather than one on `PumpLoopContext`: the main
+    /// arms are not trait code, and both need it.
+    ///
+    /// The fallback is the meter, and the meter first. Each of these sites used to read
+    /// `get_input_flow_rate().unwrap_or(0.0)`, and going straight to zero tells a PID there is
+    /// no flow -- a measurement, rather than the absence of one. The terminal zero here is
+    /// reached only when neither source exists at all, which the `f32` this returns leaves no
+    /// way to express otherwise; a machine with no tacho and no meter has nothing to control on.
+    fn input_flow_for_control(&mut self) -> f32 {
+        self.last_fused_input_flow_rate
+            .or_else(|| self.group.get_input_flow_rate())
+            .unwrap_or(0.0) as f32
+    }
+
     async fn update_group_pump(&mut self, delta_t: f32) -> PumpOutput {
         // Calculate elapsed time for curve evaluation if needed
         let elapsed_seconds = self.curve_start_time
@@ -1180,13 +1205,13 @@ impl<
             GroupBrewControlMode::GroupFlowRate => {
                 self.pump_pid.setpoint = control_state.values.flow_rate as f32;
                 self.pump_pid.set_parameters(self.configuration.persistent.group.flow_rate_pid_parameters);
-                self.group.get_input_flow_rate().unwrap_or(0.0) as f32
+                self.input_flow_for_control()
             },
             GroupBrewControlMode::GroupFlowRateCurve => {
                 let target = control_state.values.flow_rate_curve.evaluate(elapsed_seconds);
                 self.pump_pid.setpoint = target;
                 self.pump_pid.set_parameters(self.configuration.persistent.group.flow_rate_pid_parameters);
-                self.group.get_input_flow_rate().unwrap_or(0.0) as f32
+                self.input_flow_for_control()
             },
             GroupBrewControlMode::Pressure => {
                 self.pump_pid.setpoint = control_state.values.pressure as f32;
@@ -2087,18 +2112,17 @@ impl<
 {
     /// The group's tunings, which on this machine live inside its `GroupConfiguration`.
     fn pump_loop_inputs(&mut self, quantity: PumpQuantity) -> (PidParameters, f32) {
-        let group = &self.configuration.persistent.group;
+        let pressure_params = self.configuration.persistent.group.pressure_pid_parameters;
+        let flow_params = self.configuration.persistent.group.flow_rate_pid_parameters;
+        let output_flow_params = self.configuration.persistent.group.output_flow_rate_pid_parameters;
         match quantity {
             PumpQuantity::Pressure => (
-                group.pressure_pid_parameters,
+                pressure_params,
                 self.group.get_pressure().unwrap_or(0.0) as f32,
             ),
-            PumpQuantity::GroupFlowRate => (
-                group.flow_rate_pid_parameters,
-                self.group.get_input_flow_rate().unwrap_or(0.0) as f32,
-            ),
+            PumpQuantity::GroupFlowRate => (flow_params, self.input_flow_for_control()),
             PumpQuantity::OutputFlowRate => (
-                group.output_flow_rate_pid_parameters,
+                output_flow_params,
                 self.group.get_output_flow_rate().unwrap_or(0.0) as f32,
             ),
         }

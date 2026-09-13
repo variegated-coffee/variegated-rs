@@ -774,6 +774,22 @@ impl<
         }
     }
 
+    /// The flow the pump loops regulate: the fused estimate, falling back to the meter.
+    ///
+    /// See the dual-boiler twin for why both loops must read the same one, why the fallback is
+    /// the meter rather than zero, and why this is inherent rather than on `PumpLoopContext`.
+    ///
+    /// **Provisional on this machine.** The model underneath the estimate is fitted to the
+    /// GS3, and this pump leaks materially more at the same pressure; the estimator's adaptive
+    /// gain absorbs part of that against this machine's own meter, but the correction is
+    /// bounded. Watch the flow-controlled modes here before trusting them the way the GS3's
+    /// can be trusted.
+    fn input_flow_for_control(&mut self) -> f32 {
+        self.last_fused_input_flow_rate
+            .or_else(|| self.group.get_input_flow_rate())
+            .unwrap_or(0.0) as f32
+    }
+
     /// Step the limit loop, or `None` if no limit is running this iteration.
     ///
     /// `commanded` is what the pump is being driven at right now; an engaging loop inherits
@@ -796,14 +812,14 @@ impl<
                 self.pump_pid.setpoint = actual_pump_control_state.values.flow_rate as f32;
                 self.pump_pid.set_parameters(self.configuration.persistent.pid_parameters.pump_flow_rate_params);
 
-                self.group.get_input_flow_rate().unwrap_or(0.0) as f32
+                self.input_flow_for_control()
             },
             GroupBrewControlMode::GroupFlowRateCurve => {
                 let target = actual_pump_control_state.values.flow_rate_curve.evaluate(elapsed_seconds);
                 self.pump_pid.setpoint = target;
                 self.pump_pid.set_parameters(self.configuration.persistent.pid_parameters.pump_flow_rate_params);
 
-                self.group.get_input_flow_rate().unwrap_or(0.0) as f32
+                self.input_flow_for_control()
             },
             GroupBrewControlMode::Pressure => {
                 self.pump_pid.setpoint = actual_pump_control_state.values.pressure as f32;
@@ -1682,13 +1698,18 @@ impl<
     ChannelM: RawMutex,
     M: RawMutex,
     StorageM: RawMutex + 'static,
-    SettingsStoreT: SettingsStorage<SingleBoilerSingleGroupPersistentConfiguration>,
+    // `+ 'a` on the stores, matching the inherent impl above. The pump loop's process
+    // variable now comes from `input_flow_for_control`, an inherent method, and calling it
+    // from here is what makes these bounds necessary: the inherent impl declares them, so an
+    // impl that borrows `&mut self` to reach it has to promise the same thing. The sibling
+    // `MachineCommandContext` impl below has carried them all along.
+    SettingsStoreT: SettingsStorage<SingleBoilerSingleGroupPersistentConfiguration> + 'a,
     RoutineRepoT: RoutineRepository + 'static,
     ScheduleStoreT: ScheduleStore + 'static,
-    BluetoothStoreT: SettingsStorage<BluetoothAssociations>,
-    WifiStoreT: SettingsStorage<StoredWifiCredentials>,
-    UploadStoreT: SettingsStorage<ShotUploadConfig>,
-    TimezoneStoreT: SettingsStorage<TimezoneSetting>,
+    BluetoothStoreT: SettingsStorage<BluetoothAssociations> + 'a,
+    WifiStoreT: SettingsStorage<StoredWifiCredentials> + 'a,
+    UploadStoreT: SettingsStorage<ShotUploadConfig> + 'a,
+    TimezoneStoreT: SettingsStorage<TimezoneSetting> + 'a,
     const N_CHANNEL: usize,
     const N_WATCH: usize,
     const N_SUBS: usize,
@@ -1698,18 +1719,18 @@ impl<
 {
     /// One heating element and one pump, so all three tunings live in one flat struct.
     fn pump_loop_inputs(&mut self, quantity: PumpQuantity) -> (PidParameters, f32) {
-        let params = &self.configuration.persistent.pid_parameters;
+        let pressure_params = self.configuration.persistent.pid_parameters.pump_pressure_params;
+        let flow_params = self.configuration.persistent.pid_parameters.pump_flow_rate_params;
+        let output_flow_params =
+            self.configuration.persistent.pid_parameters.pump_output_flow_rate_params;
         match quantity {
             PumpQuantity::Pressure => (
-                params.pump_pressure_params,
+                pressure_params,
                 self.group.get_pressure().unwrap_or(0.0) as f32,
             ),
-            PumpQuantity::GroupFlowRate => (
-                params.pump_flow_rate_params,
-                self.group.get_input_flow_rate().unwrap_or(0.0) as f32,
-            ),
+            PumpQuantity::GroupFlowRate => (flow_params, self.input_flow_for_control()),
             PumpQuantity::OutputFlowRate => (
-                params.pump_output_flow_rate_params,
+                output_flow_params,
                 self.group.get_output_flow_rate().unwrap_or(0.0) as f32,
             ),
         }
