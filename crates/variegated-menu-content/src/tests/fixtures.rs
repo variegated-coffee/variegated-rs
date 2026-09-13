@@ -124,6 +124,8 @@ pub fn full_context() -> MenuContext {
                 ..Default::default()
             }),
             brew_actions: Some(BrewActions::default()),
+            empty_tank_guard: Some(true),
+            finish_run_on_empty: Some(true),
         },
         panel_origin: Default::default(),
         panel_origin_max: variegated_controller_types::panel::PanelOrigin { x: 38, y: 53 },
@@ -156,6 +158,7 @@ pub struct Shape {
     scale_timer: bool,
     scale_present: bool,
     routine_runnable: bool,
+    tank_present: bool,
 }
 
 impl Shape {
@@ -172,7 +175,16 @@ impl Shape {
             bluetooth: self.bluetooth.as_ref(),
             schedules: self.schedules.as_ref(),
             brew_target_unit: crate::tree::brew_target_unit(&self.ctx.config),
+            tank_present: self.tank_present,
         }
+    }
+
+    /// Change whether this machine is fed from a tank, holding everything else still.
+    ///
+    /// For the tests that are about a list getting shorter: varying one answer is what makes
+    /// the two row sets comparable, exactly as `set_scale_calibration` does.
+    pub fn set_tank_present(&mut self, present: bool) {
+        self.tank_present = present;
     }
 
     /// Change what the fitted scale can do, holding everything else still.
@@ -205,6 +217,7 @@ pub fn shapes() -> AllocVec<Shape> {
     let (defs, rows) = routines(6, true);
     out.push(Shape {
         name: "populated",
+        tank_present: true,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("open", 3)),
@@ -221,6 +234,7 @@ pub fn shapes() -> AllocVec<Shape> {
     // frame after opening a menu actually holds, and is not the same as an empty list.
     out.push(Shape {
         name: "nothing fetched",
+        tank_present: true,
         routines_defs: AllocVec::new(),
         routine_rows: None,
         routine: None,
@@ -238,6 +252,7 @@ pub fn shapes() -> AllocVec<Shape> {
     let (defs, rows) = routines(0, true);
     out.push(Shape {
         name: "fetched but empty",
+        tank_present: true,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("no params", 0)),
@@ -255,6 +270,7 @@ pub fn shapes() -> AllocVec<Shape> {
     let (defs, rows) = routines(variegated_machine_menu::MAX_MENU_ROUTINES, true);
     out.push(Shape {
         name: "full lists",
+        tank_present: true,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("max params", variegated_machine_menu::MAX_ROUTINE_PARAMETERS)),
@@ -273,6 +289,7 @@ pub fn shapes() -> AllocVec<Shape> {
     let (defs, rows) = routines(3, false);
     out.push(Shape {
         name: "scale cannot calibrate",
+        tank_present: true,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("unrunnable", 2)),
@@ -290,6 +307,7 @@ pub fn shapes() -> AllocVec<Shape> {
     let (defs, rows) = routines(4, true);
     out.push(Shape {
         name: "machine off",
+        tank_present: true,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("open", 2)),
@@ -307,6 +325,7 @@ pub fn shapes() -> AllocVec<Shape> {
     let (defs, rows) = routines(2, true);
     out.push(Shape {
         name: "brew mode off",
+        tank_present: true,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("open", 1)),
@@ -322,6 +341,30 @@ pub fn shapes() -> AllocVec<Shape> {
             },
             ..full_context()
         },
+        scale_calibration: ScaleCalibration::Available,
+        scale_timer: true,
+        scale_present: true,
+        routine_runnable: true,
+    });
+
+    // A machine with no tank at all -- the single-boiler machine's real shape, where the
+    // firmware passes `None` for the tank and its `MachineDefinition` declares none.
+    //
+    // Here for the reason "scale cannot calibrate" is here: this is the shape in which
+    // `MenuId::Settings` is *shorter*, and a stale selection index is how a shorter list goes
+    // wrong. Without it the hidden-row branch would ship having never been walked, which is
+    // exactly what `tank_present` exists to prevent -- and everything else about this machine is
+    // healthy, so a failure here can only be about the tank.
+    let (defs, rows) = routines(2, true);
+    out.push(Shape {
+        name: "no tank",
+        tank_present: false,
+        routines_defs: defs,
+        routine_rows: Some(rows),
+        routine: Some(routine("open", 1)),
+        schedules: Some(schedules(1)),
+        bluetooth: Some(bluetooth(1)),
+        ctx: full_context(),
         scale_calibration: ScaleCalibration::Available,
         scale_timer: true,
         scale_present: true,

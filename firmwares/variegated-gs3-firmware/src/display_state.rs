@@ -235,6 +235,9 @@ impl DisplayState {
                 self.machine_definition,
                 &self.status.peripheral_status,
             ),
+            // Not live, like `scale_timer` below: a machine does not grow a tank while it runs,
+            // so this is a fact about the fitted hardware rather than about its liveness.
+            tank_present: self.machine_definition.is_some_and(crate::menu::tank_present),
             // Not live, unlike the two above: whether the fitted scale *has* a timer cannot
             // change while the machine runs, only whether it is answering can.
             scale_timer: crate::menu::scale_timer(self.machine_definition),

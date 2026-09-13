@@ -125,7 +125,12 @@ pub fn rows(menu: MenuId, data: &MenuData, profile: &MenuProfile) -> RowSet {
     }
 
     match menu {
-        MenuId::Root | MenuId::Settings | MenuId::WifiInfo | MenuId::Display | MenuId::Scale => {
+        MenuId::Root
+        | MenuId::Settings
+        | MenuId::WifiInfo
+        | MenuId::Display
+        | MenuId::Scale
+        | MenuId::Water => {
             for (position, item) in fixed_items(menu).iter().enumerate() {
                 if !offered(item.kind, data) {
                     continue;
@@ -186,6 +191,11 @@ pub fn rows(menu: MenuId, data: &MenuData, profile: &MenuProfile) -> RowSet {
 fn offered(kind: MenuItemKind, data: &MenuData) -> bool {
     if kind.is_calibration() {
         return data.scale_calibration.is_offered();
+    }
+    // Same permanence argument, one step stronger: a scale that cannot calibrate might be
+    // swapped for one that can, but a machine does not grow a tank.
+    if kind.needs_tank() {
+        return data.tank_present;
     }
     true
 }

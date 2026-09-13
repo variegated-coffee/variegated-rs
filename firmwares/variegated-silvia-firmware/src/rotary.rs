@@ -473,6 +473,11 @@ where
             brew_target_unit: variegated_menu_content::tree::brew_target_unit(
                 &Self::menu_config(configuration),
             ),
+            // A `None` definition reads as *no tank*, for the reason `scale_calibration` above
+            // gives: hiding the rows is the answer that cannot offer something and then take it
+            // away under the cursor. This machine has no tank in any case, so the `Water`
+            // submenu never appears on it.
+            tank_present: definition.is_some_and(variegated_menu_content::tank_present),
         }
     }
 

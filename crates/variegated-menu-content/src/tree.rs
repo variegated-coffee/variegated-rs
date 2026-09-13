@@ -121,6 +121,13 @@ pub enum MenuId {
     Display,
     /// Scale actions: tare, and calibration where the fitted scale supports it.
     Scale,
+    /// What the machine does when the supply tank runs dry.
+    ///
+    /// A submenu rather than two rows inline in `Settings`, which already carries twelve against
+    /// a four-row panel. It also means hiding the feature on a tankless machine changes that
+    /// list's length by one instead of two -- MENU-STRUCTURE.md's argument for `Brew press`
+    /// applies: a list that changes length under the user is the thing to minimise.
+    Water,
     /// What the radio is connected to. Read-only.
     WifiInfo,
     /// One row per Bluetooth association.
@@ -174,6 +181,7 @@ impl MenuId {
             | MenuId::RoutineParameters(_)
             | MenuId::Display
             | MenuId::Scale
+            | MenuId::Water
             | MenuId::WifiInfo
             | MenuId::Bluetooth
             | MenuId::Schedules
@@ -241,6 +249,25 @@ pub enum MenuItemKind {
     ShowOutputTemperature,
     /// Opens the scale submenu.
     OpenScale,
+    /// Opens the water submenu.
+    OpenWater,
+    /// Toggles whether an empty supply tank refuses to start a brew, a routine or a tap pull.
+    ///
+    /// A switch rather than a threshold, and that split is the placement rule: what can change
+    /// without rebuilding the machine -- plumbing it to mains, running it from a jug -- belongs
+    /// on the panel, and the number describing how the machine works does not. The thresholds
+    /// live in the web UI, where MENU-STRUCTURE.md §5 leaves them.
+    ///
+    /// Acts in place, like a Bluetooth row.
+    EmptyTankGuard,
+    /// Toggles whether a routine already running may finish once the tank reads empty.
+    ///
+    /// Named for what a user sees rather than for the field: the panel's word for a routine is
+    /// `Run`. It governs routines only -- a service-boiler fill stops on an empty tank whatever
+    /// this says, because a fill is not a shot with a wet puck in it.
+    ///
+    /// Acts in place.
+    FinishRunOnEmpty,
     /// Opens the Wi-Fi info submenu.
     OpenWifiInfo,
     /// Opens the Bluetooth submenu.
@@ -319,6 +346,16 @@ impl MenuItemKind {
     pub(crate) const fn is_calibration(self) -> bool {
         matches!(self, Self::ScaleZeroCalibrate | Self::ScaleCalibrate100g)
     }
+
+    /// Whether this row only means anything on a machine fed from a tank.
+    ///
+    /// `pub(crate)` for [`Self::is_calibration`]'s reason: `rows` is where a row's existence is
+    /// decided, and this is the question behind it. The two rows *inside* the submenu are listed
+    /// as well as the row that opens it, so that a frame reached directly on a tankless machine
+    /// is empty rather than offering controls the machine cannot honour.
+    pub(crate) const fn needs_tank(self) -> bool {
+        matches!(self, Self::OpenWater | Self::EmptyTankGuard | Self::FinishRunOnEmpty)
+    }
 }
 
 /// What the brew target row is called, what unit it carries and what it currently reads.
@@ -388,6 +425,7 @@ const SETTINGS_ITEMS: &[MenuItem] = &[
     MenuItem { label: "Brew mode", kind: MenuItemKind::BrewMode },
     MenuItem { label: "Brew press", kind: MenuItemKind::BrewTarget },
     MenuItem { label: "Standby", kind: MenuItemKind::Standby },
+    MenuItem { label: "Water", kind: MenuItemKind::OpenWater },
     MenuItem { label: "Scale", kind: MenuItemKind::OpenScale },
     MenuItem { label: "Wi-Fi Setup", kind: MenuItemKind::WifiProvisioning },
     MenuItem { label: "Wi-Fi Info", kind: MenuItemKind::OpenWifiInfo },
@@ -401,6 +439,22 @@ const SETTINGS_ITEMS: &[MenuItem] = &[
     // machine. The panel is the only place the judgement can be made.
     MenuItem { label: "Screen X", kind: MenuItemKind::PanelOriginX },
     MenuItem { label: "Screen Y", kind: MenuItemKind::PanelOriginY },
+];
+
+/// What the machine does when the supply tank runs dry.
+///
+/// Two switches and no numbers, deliberately. MENU-STRUCTURE.md §5 excludes interlock thresholds
+/// from this panel -- "with dry-firing an element at the other end of the mistake" -- and that
+/// argument is about the numbers, not about whether the feature can be turned on. The exclusion
+/// is narrowed here the way `Schedules` narrowed its own: the switches are offered, the
+/// thresholds stay in the browser.
+///
+/// Both rows are hidden entirely on a machine with no tank rather than greyed, for
+/// `SCALE_ITEMS`' permanence reason: a machine does not grow a tank, so a row that could never
+/// become available is a control that can only ever disappoint.
+pub(crate) const WATER_ITEMS: &[MenuItem] = &[
+    MenuItem { label: "Tank guard", kind: MenuItemKind::EmptyTankGuard },
+    MenuItem { label: "Finish run", kind: MenuItemKind::FinishRunOnEmpty },
 ];
 
 /// What happens to the scale at the start of a shot, then the things you do to it by hand.
@@ -470,6 +524,7 @@ pub(crate) const ALL_ITEM_TABLES: &[&[MenuItem]] = &[
     ROOT_ITEMS,
     SETTINGS_ITEMS,
     SCALE_ITEMS,
+    WATER_ITEMS,
     WIFI_INFO_ITEMS,
     SCHEDULE_ITEM_ITEMS,
     DISPLAY_ITEMS,
@@ -511,6 +566,7 @@ pub(crate) fn fixed_items(menu: MenuId) -> &'static [MenuItem] {
         MenuId::Root => ROOT_ITEMS,
         MenuId::Settings => SETTINGS_ITEMS,
         MenuId::Scale => SCALE_ITEMS,
+        MenuId::Water => WATER_ITEMS,
         MenuId::WifiInfo => WIFI_INFO_ITEMS,
         MenuId::Display => DISPLAY_ITEMS,
         // `ScheduleItem` deliberately does not route through here. Its rows are
@@ -581,6 +637,15 @@ pub struct MenuData<'a> {
     pub schedules: Option<&'a ScheduleRows>,
     /// The unit [`MenuId::EditBrewTarget`] is currently editing. See [`editor_unit`].
     pub brew_target_unit: Option<ParameterUnit>,
+    /// Whether this machine is fed from a tank, for the `Water` submenu.
+    ///
+    /// Supplied for [`Self::scale_calibration`]'s reason -- answering it needs a
+    /// `MachineDefinition`, which this module does not see -- and it decides a list length the
+    /// same way, so it must come from one implementation. See [`crate::water::tank_present`].
+    ///
+    /// A `bool` rather than that field's three states: a machine does not grow a tank, so there
+    /// is no transient case worth greying.
+    pub tank_present: bool,
 }
 
 impl MenuData<'_> {
@@ -852,6 +917,7 @@ pub fn title<'a>(menu: MenuId, data: &MenuData<'a>) -> &'a str {
         MenuId::EditPanelOriginX => "Screen X",
         MenuId::EditPanelOriginY => "Screen Y",
         MenuId::Scale => "Scale",
+        MenuId::Water => "Water",
         MenuId::Display => "Display",
         MenuId::WifiInfo => "Wi-Fi Info",
         MenuId::Bluetooth => "Bluetooth",
@@ -951,6 +1017,16 @@ pub struct MenuConfig {
     /// What the group does to its scale when a brew starts. `None` until the first
     /// `Configuration`, which greys the two rows rather than showing an invented `OFF`.
     pub brew_actions: Option<variegated_controller_types::BrewActions>,
+    /// Whether an empty tank refuses to start anything. `None` until the first
+    /// `Configuration`.
+    ///
+    /// `Option` for `brew_actions`' reason and not merely for symmetry: "off" is a claim about
+    /// a safety interlock, and showing it before the machine has said so would be a wrong value
+    /// rather than a missing one.
+    pub empty_tank_guard: Option<bool>,
+    /// Whether a routine already running may finish once the tank reads empty. `None` until the
+    /// first `Configuration`.
+    pub finish_run_on_empty: Option<bool>,
 }
 
 impl MenuConfig {
@@ -982,6 +1058,11 @@ impl MenuConfig {
                 .group_configurations
                 .get(&GROUP)
                 .map(|g| g.brew_actions),
+            // Machine-wide rather than per-group, and not an `Option` on `Configuration` -- so
+            // these are `Some` the moment any configuration has arrived, which is exactly what
+            // the `None` above means for a row that has not heard from the machine yet.
+            empty_tank_guard: Some(configuration.machine_config.prevent_start_on_empty_tank),
+            finish_run_on_empty: Some(configuration.machine_config.allow_continue_on_empty_tank),
         }
     }
 }
@@ -1290,6 +1371,22 @@ pub fn value(row: &MenuRow, ctx: &MenuContext) -> Option<MenuValue> {
             MenuItemKind::ShowOutputTemperature => {
                 Some(on_off(ctx.data_points.output_temperature))
             }
+            // `n/a` rather than `OFF` before the first `Configuration`, matching `BrewMode` and
+            // for a sharper version of its reason: these say what a safety interlock will do,
+            // and "off" is a claim about the machine rather than an absence of one. `activate`
+            // refuses in the same window, so the row never looks pressable while it is not.
+            //
+            // Unlike the `Show*` rows above they are not always known: those come from a panel
+            // settings key that always has a value, these from a machine that may not have
+            // spoken yet.
+            MenuItemKind::EmptyTankGuard => Some(match ctx.config.empty_tank_guard {
+                Some(enabled) => on_off(enabled),
+                None => MenuValue::Text(UNAVAILABLE),
+            }),
+            MenuItemKind::FinishRunOnEmpty => Some(match ctx.config.finish_run_on_empty {
+                Some(enabled) => on_off(enabled),
+                None => MenuValue::Text(UNAVAILABLE),
+            }),
             // The three schedule field kinds are reached only as `MenuRow::ScheduleField`,
             // below, which is what carries the schedule their values come from. A bare
             // `MenuRow::Item` with one of these kinds is a row this file did not build.
@@ -1303,6 +1400,7 @@ pub fn value(row: &MenuRow, ctx: &MenuContext) -> Option<MenuValue> {
             | MenuItemKind::OpenRoutines
             | MenuItemKind::OpenDisplay
             | MenuItemKind::OpenScale
+            | MenuItemKind::OpenWater
             | MenuItemKind::OpenWifiInfo
             | MenuItemKind::OpenBluetooth
             | MenuItemKind::OpenSchedules
@@ -1708,6 +1806,22 @@ pub fn activate(row: &MenuRow, ctx: &MenuContext) -> MenuActivation {
                 MachineCommand::SetMachineMode(MachineMode::PowerSaveStandby),
             ),
             MenuItemKind::OpenScale => MenuActivation::Enter(MenuId::Scale),
+            MenuItemKind::OpenWater => MenuActivation::Enter(MenuId::Water),
+            // Both refused until the current value is known, for `BrewMode`'s reason: a toggle
+            // needs a "this" before it can mean "not this", and guessing would write a setting
+            // the operator never saw. The value column already reads `n/a` when that is so.
+            MenuItemKind::EmptyTankGuard => match ctx.config.empty_tank_guard {
+                Some(enabled) => {
+                    MenuActivation::Command(MachineCommand::SetPreventStartOnEmptyTank(!enabled))
+                }
+                None => MenuActivation::Refuse,
+            },
+            MenuItemKind::FinishRunOnEmpty => match ctx.config.finish_run_on_empty {
+                Some(enabled) => {
+                    MenuActivation::Command(MachineCommand::SetAllowContinueOnEmptyTank(!enabled))
+                }
+                None => MenuActivation::Refuse,
+            },
             MenuItemKind::OpenWifiInfo => MenuActivation::Enter(MenuId::WifiInfo),
             MenuItemKind::OpenBluetooth => MenuActivation::Enter(MenuId::Bluetooth),
             MenuItemKind::ScaleTare => {
@@ -1957,6 +2071,7 @@ pub fn confirm_editor(menu: MenuId, value: f32, config: &MenuConfig) -> Option<M
         | MenuId::Routines
         | MenuId::RoutineParameters(_)
         | MenuId::Scale
+        | MenuId::Water
         | MenuId::Display
         | MenuId::WifiInfo
         | MenuId::Bluetooth

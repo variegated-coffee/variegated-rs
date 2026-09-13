@@ -69,6 +69,98 @@ fn activate_row(
     Some(drive(machine, shape, profile, &intents))
 }
 
+/// The shape with this name, or a panic naming the one that was missing.
+///
+/// By name rather than by index into `shapes()`: an index silently selects a different world
+/// the moment that list is reordered or grown, and a test that passes against the wrong fixture
+/// is worse than one that fails.
+fn shape_named(name: &str) -> Shape {
+    shapes()
+        .into_iter()
+        .find(|shape| shape.name == name)
+        .unwrap_or_else(|| panic!("no fixture shape named {name}"))
+}
+
+/// The tank guard sends the opposite of what its value column shows.
+///
+/// The whole contract of an in-place toggle: what is on screen is the current state, and
+/// pressing it asks for the other one. Getting this backwards is invisible until someone
+/// switches a safety interlock off by trying to switch it on.
+#[test]
+fn the_tank_guard_sends_the_opposite_of_what_it_shows() {
+    for profile in profiles() {
+        // `full_context` has the guard on, so the press must ask for off.
+        let shape = shape_named("populated");
+        let mut machine = MenuMachine::closed();
+        machine.handle_open(MenuId::Water);
+
+        let (_, commands) =
+            activate_row(&mut machine, &shape, &profile, MenuItemKind::EmptyTankGuard)
+                .expect("the tank guard row is offered on a machine with a tank");
+
+        // `matches!` rather than `assert_eq!`: `MachineCommand` implements neither `PartialEq`
+        // nor `Debug`, and it should not -- several variants carry a whole `Routine`, and one
+        // carries an upload token whose `Format` impl deliberately elides it.
+        assert_eq!(commands.len(), 1, "a toggle sends exactly one command");
+        assert!(
+            matches!(commands[0], MachineCommand::SetPreventStartOnEmptyTank(false)),
+            "the guard is on, so pressing it must ask for off"
+        );
+    }
+}
+
+/// The tank guard refuses until the machine has said what it is set to.
+///
+/// A toggle needs a "this" before it can mean "not this". `Configuration` arrives every ten
+/// seconds and `Status` at 10 Hz, so there is a real window after boot in which the menu can be
+/// opened and this row does not yet know its own state -- and guessing would write a setting
+/// the operator never saw, to a safety interlock.
+///
+/// The row still *exists* here, because the machine has a tank; it is the value that is
+/// unknown. `walk::a_refusal_is_always_announced` is what holds down that it reads `n/a` first.
+#[test]
+fn the_tank_guard_refuses_until_the_configuration_arrives() {
+    for profile in profiles() {
+        let shape = shape_named("nothing fetched");
+        let mut machine = MenuMachine::closed();
+        machine.handle_open(MenuId::Water);
+
+        let (_, commands) =
+            activate_row(&mut machine, &shape, &profile, MenuItemKind::EmptyTankGuard)
+                .expect("the row is offered; it is the value that is unknown");
+
+        assert!(
+            commands.is_empty(),
+            "a toggle with no known state must not write one it invented"
+        );
+    }
+}
+
+/// The finish-run toggle writes its own field and leaves the guard alone.
+///
+/// The two rows sit next to each other and write adjacent fields of one struct, which is
+/// exactly the shape in which a transposition ships and is never noticed: both are booleans,
+/// both default to a value that looks plausible, and the wrong one being written only shows up
+/// on a machine that has run out of water mid-routine.
+#[test]
+fn the_finish_run_toggle_writes_only_its_own_field() {
+    for profile in profiles() {
+        let shape = shape_named("populated");
+        let mut machine = MenuMachine::closed();
+        machine.handle_open(MenuId::Water);
+
+        let (_, commands) =
+            activate_row(&mut machine, &shape, &profile, MenuItemKind::FinishRunOnEmpty)
+                .expect("the finish-run row is offered on a machine with a tank");
+
+        assert_eq!(commands.len(), 1, "a toggle sends exactly one command");
+        assert!(
+            matches!(commands[0], MachineCommand::SetAllowContinueOnEmptyTank(false)),
+            "the row must write its own field, with the opposite of what it shows"
+        );
+    }
+}
+
 /// Pressing Next forever never leaves the screen, and never wedges.
 ///
 /// A knob is turned further than a list is long as a matter of course. On the GS3 that wraps

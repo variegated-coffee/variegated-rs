@@ -1186,6 +1186,8 @@ impl ButtonEventHandler {
                 bluetooth: self.bluetooth.as_ref(),
                 schedules: self.schedules.as_ref(),
                 brew_target_unit: crate::menu::brew_target_unit(&self.menu_config),
+                // Not live, like `scale_timer`: a machine does not grow a tank while it runs.
+                tank_present: self.machine_definition.is_some_and(crate::menu::tank_present),
             };
             menu.handle(intent, &data, &self.menu_context, &PANEL)
         };

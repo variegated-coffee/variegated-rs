@@ -30,6 +30,12 @@
 // silently. Naming them means that collision is a compile error, and it says which half of
 // `crate::menu::` is this machine's and which is borrowed.
 pub use variegated_menu_content::scale_calibration::ScaleCalibration;
+// A plain re-export rather than one of the capability wrappers below, and the difference is
+// where the answer comes from. Those four wrap `variegated-controller-lib`, whose unconditional
+// `embassy-time` would drag its providers into the menu crate's test binary; this one needs only
+// a `MachineDefinition`, which is a `variegated-controller-types` value the menu crate already
+// takes. So there is nothing to wrap -- only a name to keep saying `crate::menu::`.
+pub use variegated_menu_content::water::tank_present;
 pub use variegated_menu_content::tree::{
     brew_target_unit, pending_fetch, EditorState, MenuConfig, MenuContext, MenuData, MenuFetch,
     MenuId, MenuKind, MenuValue, LIST_FUNCTION_ROUTINES, MENU_VISIBLE_ROWS,
