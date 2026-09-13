@@ -30,13 +30,19 @@
 // silently. Naming them means that collision is a compile error, and it says which half of
 // `crate::menu::` is this machine's and which is borrowed.
 pub use variegated_menu_content::scale_calibration::ScaleCalibration;
+// A plain re-export rather than one of the capability wrappers below, and the difference is
+// where the answer comes from. Those four wrap `variegated-controller-lib`, whose unconditional
+// `embassy-time` would drag its providers into the menu crate's test binary; this one needs only
+// a `MachineDefinition`, which is a `variegated-controller-types` value the menu crate already
+// takes. So there is nothing to wrap -- only a name to keep saying `crate::menu::`.
+pub use variegated_menu_content::water::tank_present;
 pub use variegated_menu_content::tree::{
     brew_target_unit, pending_fetch, EditorState, MenuConfig, MenuContext, MenuData, MenuFetch,
     MenuId, MenuKind, MenuValue, LIST_FUNCTION_ROUTINES, MENU_VISIBLE_ROWS,
 };
 
 use embassy_time::{Duration, Instant};
-use variegated_controller_lib::command::shot::DoseRefusal;
+use variegated_controller_lib::command::shot::RefusalReason;
 use variegated_controller_types::bluetooth::BluetoothPeripheralList;
 use variegated_controller_types::panel::{PanelDataPoints, PanelOrigin};
 use variegated_controller_types::routines::core::Routine;
@@ -212,15 +218,18 @@ pub struct MenuSnapshot {
 
 /// Something the machine refused to do, for the panel to say so.
 ///
-/// Carries [`DoseRefusal`] rather than a second enum of its own. The decision and the wording
+/// Carries [`RefusalReason`] rather than a second enum of its own. The decision and the wording
 /// are genuinely different concerns -- one is arithmetic on a reading, tested in
 /// `variegated-controller-lib` where a test binary can run, and the other is two strings with a
 /// width budget -- but they are not two *vocabularies*, and a parallel enum here would be one
 /// more mapping to keep in step for nothing.
+///
+/// That argument is why the enum *widened* when the empty-tank interlock needed to say it had
+/// refused, rather than gaining a neighbour: this type did not have to change at all.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
 pub struct Notice {
     /// Why the machine refused.
-    pub refusal: DoseRefusal,
+    pub refusal: RefusalReason,
     /// When the displays should stop drawing it.
     pub until: Instant,
 }
@@ -230,10 +239,13 @@ pub struct Notice {
 /// Here rather than on [`DoseRefusal`] because it is this panel's wording: the character LCD
 /// below needs different strings for the same refusal, and a shared crate should not be
 /// choosing between them.
-pub const fn notice_panel_line(refusal: DoseRefusal) -> &'static str {
+pub const fn notice_panel_line(refusal: RefusalReason) -> &'static str {
     match refusal {
-        DoseRefusal::NoReading => "NO SCALE",
-        DoseRefusal::NothingOnScale => "NOTHING ON THE SCALE",
+        RefusalReason::NoReading => "NO SCALE",
+        RefusalReason::NothingOnScale => "NOTHING ON THE SCALE",
+        // One line for brew, routine and tap alike. The operator knows which button they
+        // pressed; what they need is why nothing happened.
+        RefusalReason::TankEmpty => "TANK EMPTY",
     }
 }
 
@@ -243,10 +255,15 @@ pub const fn notice_panel_line(refusal: DoseRefusal) -> &'static str {
 /// `allow(dead_code)`: the narrower gate is what keeps a genuine regression reportable in the
 /// builds that *do* compile it. The same reason `display::mod` gates the renderer itself.
 #[cfg(feature = "character-display")]
-pub const fn notice_lcd_rows(refusal: DoseRefusal) -> (&'static str, &'static str) {
+pub const fn notice_lcd_rows(refusal: RefusalReason) -> (&'static str, &'static str) {
     match refusal {
-        DoseRefusal::NoReading => ("  Dose refused  ", "    No scale    "),
-        DoseRefusal::NothingOnScale => ("  Dose refused  ", "Nothing on scale"),
+        RefusalReason::NoReading => ("  Dose refused  ", "    No scale    "),
+        RefusalReason::NothingOnScale => ("  Dose refused  ", "Nothing on scale"),
+        // "Water" rather than "Brew": one string covers a brew, a routine and a tap pull, and
+        // naming the wrong one of the three would be worse than naming none. Sixteen columns
+        // each, hand-counted like their neighbours -- the padding is the contract, because
+        // `pad_or_truncate_to_16` cuts from the right and would eat the row rather than fail.
+        RefusalReason::TankEmpty => (" Water refused  ", "   Tank empty   "),
     }
 }
 

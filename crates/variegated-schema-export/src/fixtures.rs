@@ -544,6 +544,9 @@ fn machine_commands() -> Vec<MachineCommand> {
             SetGroupBrewLimit(..) => {}
             ControlScaleTimer(..) => {}
             SetGroupBrewActions(..) => {}
+            SetPreventStartOnEmptyTank(_) => {}
+            SetAllowContinueOnEmptyTank(_) => {}
+            SetTankConfiguration(..) => {}
         }
     }
 
@@ -762,6 +765,34 @@ fn machine_commands() -> Vec<MachineCommand> {
         ControlScaleTimer(
             ScaleSelector::GroupScale(0),
             variegated_controller_types::ScaleTimerCommand::TareAndStart,
+        ),
+        // Both booleans carry the *opposite* of their stored default -- `prevent_start` defaults
+        // false and `allow_continue` defaults true -- so a decoder that skipped the payload and
+        // handed back a default would fail here rather than round-trip by luck. They are also
+        // opposite to each other, which a decoder that read one tag and reused it cannot survive.
+        SetPreventStartOnEmptyTank(true),
+        SetAllowContinueOnEmptyTank(false),
+        // All three fields `Some`, including the nested `Option<KalmanParameters>`: this is the
+        // only command on the wire carrying an option inside an option, and a decoder that reads
+        // the outer tag and assumes the inner one round-trips a half-populated struct straight
+        // past. The two thresholds differ from each other and from the shipped default of 20, so
+        // neither a transposition nor a hardcoded default passes. The four Kalman floats are
+        // distinct, finite and non-zero for the same reason -- zero is the field default, which
+        // would hide exactly the transposition this is shaped to catch.
+        SetTankConfiguration(
+            0,
+            variegated_controller_types::TankConfiguration {
+                low_level_warning_threshold: Some(35),
+                water_level_sensor_kalman_parameters: Some(
+                    variegated_controller_types::KalmanParameters {
+                        process_noise: 0.01,
+                        measurement_noise: 0.25,
+                        estimated_error: 1.5,
+                        posterior_estimate: 42.0,
+                    },
+                ),
+                empty_threshold: Some(12),
+            },
         ),
     ]
 }

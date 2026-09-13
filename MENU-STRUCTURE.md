@@ -20,6 +20,12 @@ Four things the merge settled, all of which change what is written below:
   are on both, because the commands behind them go through one shared `command/` module and
   the Silvia already runs a scheduler and pairs a Bluetooth scale.
 
+  **`Water` is the exception, and it is gated on the machine rather than on the panel.** It is
+  drawn only where a tank is fitted — which is not the same question as which machine this is.
+  A GS3 built without its FDC1004 gets the right answer for free, and the Silvia, which has no
+  tank at all, never sees the submenu. See `crate::water::tank_present` for why it is keyed on
+  the tank and not on `MenuProfile`.
+
 The Silvia keeps its own chrome: a `<-` row rather than a back button, five rows rather than
 four, clamping rather than wrapping, and its two soft buttons as the way in — one landing on
 `Routines`, the other on `Root`. That is `MenuProfile`, which generalises the
@@ -56,6 +62,30 @@ left to leave by.
 `PeripheralDefinition.support_calibration`: **hidden** where the fitted scale cannot
 calibrate (permanent, and the GS3's default Bluetooth scale is one), **greyed** where it can
 but is not answering (transient, and the row is where "switch the scale on" gets said).
+
+**A `Water` submenu has since been added to `Settings`**, holding `Tank guard` and `Finish run`
+— whether an empty supply tank refuses to start a brew, a routine or a tap pull, and whether a
+routine already running may finish. §5 excluded this area outright; the exclusion was **narrowed
+rather than overturned**, exactly as `Schedules` narrowed its own, and §4 and §5 are rewritten
+below to say so.
+
+The line it was narrowed along is worth stating, because it decides the next case too:
+
+> Configuration that is part of the machine's functioning does not belong on the display — it
+> belongs on the web or hard-coded in firmware. Configuration for anything that may be changed
+> without rebuilding the machine — plumbing it to mains, running it from a jug — *is* a
+> candidate for the menu.
+
+So the two switches are panel rows and the thresholds are not. §5's reason for excluding the
+numbers — an element dry-fired at the far end of the mistake — was always an argument about the
+*numbers*, and never about whether the feature could be turned on. `empty_threshold` and the
+low-level warning live in the web UI under the tank's **Advanced settings**;
+`minimum_safe_level` is a firmware default and is exposed in neither surface.
+
+One consequence of adding a thirteenth row: `Settings` was at exactly the twelve rows
+`tests::labels::the_short_fixed_tables_fit_one_screen` allowed, so that cap was raised to 25 at
+Magnus's direction. What that costs is recorded in the test's own doc comment — at 25 nothing
+here is within reach of it, so it no longer forces a table that scrolls to be argued for.
 
 The organising question is **not** "what settings does the machine have". It is:
 
@@ -234,6 +264,9 @@ Settings
 ├── Brew mode        Prs    cycle   Prs / Flow / Duty / Off
 ├── Brew press       9.0    edit    label and unit follow the mode above
 ├── Standby                 action  the machine state the panel cannot otherwise reach
+├── Water              >    submenu (only where a tank is fitted)
+|   ├── Tank guard    ON    toggle  refuse to brew, run or pour on an empty tank
+│   └── Finish run    ON    toggle  let a routine already going finish anyway
 ├── Scale              >    submenu
 |   ├── Auto-tare     ON    toggle  † see §3.1 — the flag is ignored today
 │   ├── Tare                action
@@ -258,11 +291,20 @@ Settings
 | `Brew press` | `…values.pressure` / `.flow_rate` / `.duty_cycle` | `SetGroupBrewControlTargetValues` ✅ | **One row that renames itself** with the mode above — `Brew press` (bar), `Brew flow` (ml/s), `Brew duty` (%), and `n/a` when the mode is `Off`. Avoids three rows of which two are always irrelevant. *(Built. Greys rather than hides — see the top of this document.)* |
 | `Auto-tare` † | `group.auto_tare_enabled` | **needed**, plus §3.1 | A workflow preference that changes with the basket and the scale in use. |
 | `Standby` | `MachineMode::PowerSaveStandby` | `SetMachineMode` ✅ | The one machine state with no panel route — `{5,3}` reaches On and Off only. |
+| `Tank guard` | `machine_config.prevent_start_on_empty_tank` | `SetPreventStartOnEmptyTank` ✅ | Whether an empty tank refuses a brew, a routine or a tap pull. Living because the *supply* is: a machine plumbed to mains, or run from a jug for a day, wants the opposite answer — and neither change involves rebuilding anything. |
+| `Finish run` | `machine_config.allow_continue_on_empty_tank` | `SetAllowContinueOnEmptyTank` ✅ | Whether a routine already going may finish once the tank reads empty. A shot with a wet puck is usually better finished than abandoned, but that is a judgement about the shots you are pulling today. Routines only — the service boiler stops filling regardless. |
 | `Tare` / `Zero cal` / `Cal 100 g` | — | all exist ✅ | **The strongest fit in the system.** Inherently physical: you need the platform empty, or a 100 g weight in your hand. Useless remotely, and calibration drifts. *(All three grey when no scale is answering: `Group::scale_tare` returns `Ok(())` with no controller, so an ungated row would report success and do nothing.)* |
 | `Wi-Fi Setup` | `comms_status.improv` | exists ✅ | **Implemented**, and already the right shape — the panel opens a window, the phone does the typing. |
 | Bluetooth toggle | `bluetooth_peripherals` | `SetBluetoothPeripheralEnabled` ✅ | Switching a scale off for a session without losing the pairing. |
 
 Three of these need a new command; only `Auto-tare` needs more than one, and §3.1 says why.
+
+The two `Water` rows needed one each, and both are built: `SetPreventStartOnEmptyTank` and
+`SetAllowContinueOnEmptyTank`, appended to `MachineCommand` alongside `SetTankConfiguration`,
+which is what the web UI writes the thresholds with. Two per-field commands rather than one
+carrying both, because `MachineConfiguration` also holds `max_shot_logs` and
+`log_sample_decimation` — which no surface edits, and which a whole-struct write would let any
+client reset by saying nothing about them.
 
 ### 3.1 A fourth filter, found while writing this: is the setting *consumed*?
 
@@ -342,7 +384,8 @@ Not on the panel. The right home differs, and the second column is the interesti
 | `heating_element_interlock` | commissioning UI | A fact about the **circuit the machine is plugged into**. Set once at install — but it is about the room, not the machine, so it survives a reflash and cannot be a feature flag. |
 | `heating_element_contention_strategy` | commissioning UI | Same power budget, same install-once. Feels like a preference; nobody changes it twice. |
 | `allow_simultaneous_operations` | **Cargo feature candidate** | A capability of the machine and its supply, fixed at build. |
-| `supply_tank_index`, `prevent_start_on_empty_tank`, `allow_continue_on_empty_tank`, tank thresholds | **Cargo feature candidate** (plus commissioning for the thresholds) | Whether the machine is plumbed or tank-fed is a machine-shape fact of exactly the kind `gear-pump` and `belka` already encode. A tank-less machine should not carry tank settings at all. |
+| `prevent_start_on_empty_tank`, `allow_continue_on_empty_tank` | **the panel** (`Water`), and the web UI | ~~Cargo feature candidate.~~ **Both halves of that verdict were wrong.** A cargo feature cannot express this at all: `default-members` builds both firmwares in one invocation and resolver 2 would unify a `gs3`/`silvia` pair into both binaries — `variegated-menu-content`'s `lib.rs` says so at length. And these are switches rather than machine shape: running from a jug, or plumbing to mains, changes the right answer without rebuilding anything. What *is* machine shape — whether a tank is fitted — decides whether the rows are drawn, and it does so as a value carried in `MenuData`. |
+| `supply_tank_index`, tank thresholds | **web UI** (the tank's *Advanced settings*) | A threshold is a number describing how a sensor reads, which is the thing §5 keeps off four buttons. A tank-less machine still should not carry tank settings, and does not: the submenu is absent rather than inert. |
 | `flow_sensor_pulses_per_liter`, `pump_tacho_pulses_per_liter` | commissioning UI | Per-**unit** sensor calibration, so not a feature flag — but a wrong value does not fail, it silently rescales every volume the machine reports and every shot log it writes, including ones already uploaded. That needs a guided flow, not a menu row. |
 | `max_shot_logs`, `log_sample_decimation` | commissioning UI | Storage and diagnostics. Nobody adjusts these while making coffee. |
 | `max_brew_time_seconds` | commissioning UI | A safety cutoff. Living-looking, but changing it is a decision about the machine's limits. Also unread on the GS3 — see §3.1. |
@@ -357,7 +400,7 @@ Not on the panel. The right home differs, and the second column is the interesti
 |---|---|---|
 | **All PID parameters** | 2 | `PidParameters` is three terms, each with a positive scale, a negative scale and two limits — twelve numbers per target across five targets. Sixty editor visits on four buttons. The Silvia exposes these on a *rotary encoder* and it is already unwieldy there. |
 | **`max_temperature`, `max_pressure`** | 3 | Bounds the setpoint editor a few rows above. A ceiling adjustable by the person hitting it is decoration. |
-| **`minimum_safe_level`, `fill_threshold`, `empty_threshold`** | 3 | Interlock thresholds, with dry-firing an element at the other end of the mistake. |
+| **`minimum_safe_level`, `fill_threshold`, `empty_threshold`** | 3 | Interlock thresholds, with dry-firing an element at the other end of the mistake. **All three are still excluded** — `empty_threshold` and the low-level warning went to the web UI under the tank's Advanced settings, and `minimum_safe_level` is a firmware default exposed in neither surface. What was carved out of this row is the pair of *switches* that turn the guard on, which are now `Water`'s two rows: this filter was always an argument about the numbers, never about whether the feature could be enabled. See the top of this document. |
 | **Schedule recurrence and actions, and adding or removing a schedule** | 2 | A day set is seven independent switches, a date is a calendar, and an action list is a second menu tree. The **time** and the **enable** of a schedule that already exists are none of those, and are built — see §3.2. |
 | **Wi-Fi credentials** | 2 | Text entry, and already solved better — Improv hands the typing to a phone, which is why `Wi-Fi Setup` is a *window* and not a form. |
 | **Shot-upload endpoint and token** | 2, 3 | Text entry, and the token must never be displayed anywhere: `ShotUploadView` deliberately carries only a `token_set` bool. A panel field would have to render what it must not render. |

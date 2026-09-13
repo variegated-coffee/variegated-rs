@@ -14,6 +14,7 @@ import {
   PidParameterTarget,
   PidParameters,
   PumpConfiguration,
+  TankConfiguration,
   RoutineIndex,
   ScheduleItem,
   BluetoothPeripheralAssociation,
@@ -755,6 +756,47 @@ export class WebSocketService {
     this.sendMachineCommand({
       type: 'SetBluetoothPeripheralEnabled',
       value: [peripheralId, enabled]
+    });
+  }
+
+  /**
+   * Whether an empty supply tank refuses to start a brew, a routine or a tap pull.
+   *
+   * Has no effect on its own: the guard also needs a threshold on the tank to compare the
+   * level against, or `is_tank_empty` short-circuits and never reads the sensor.
+   */
+  setPreventStartOnEmptyTank(enabled: boolean): void {
+    this.sendMachineCommand({
+      type: 'SetPreventStartOnEmptyTank',
+      value: enabled
+    });
+  }
+
+  /**
+   * Whether a routine already running may finish once the tank reads empty.
+   *
+   * Routines only. A service-boiler fill stops the moment the tank reads empty whatever this
+   * says -- a shot with a wet puck is worth finishing, and a fill is not a shot.
+   */
+  setAllowContinueOnEmptyTank(enabled: boolean): void {
+    this.sendMachineCommand({
+      type: 'SetAllowContinueOnEmptyTank',
+      value: enabled
+    });
+  }
+
+  /**
+   * A tank's thresholds and its level filter, as one struct.
+   *
+   * The whole struct rather than a field, following `SetGroupPumpConfiguration`: the three are
+   * edited on one pane, so there is no surface that writes one while ignorant of the others.
+   * Callers must carry through what they are not editing -- saving a threshold with the filter
+   * dropped would clear the filter as a side effect.
+   */
+  setTankConfiguration(tankIndex: number, config: TankConfiguration): void {
+    this.sendMachineCommand({
+      type: 'SetTankConfiguration',
+      value: [tankIndex, config]
     });
   }
 

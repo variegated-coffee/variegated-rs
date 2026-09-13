@@ -1017,7 +1017,10 @@ export const MachineCommandSchema = enumType('MachineCommand', {
   SetTimezone: newtypeVariant('SetTimezone', TimezoneSettingSchema),
   SetGroupBrewLimit: tupleVariant('SetGroupBrewLimit', u8(), GroupBrewLimitModeSchema, option(GroupBrewControlTargetValuesUpdateSchema)),
   ControlScaleTimer: tupleVariant('ControlScaleTimer', ScaleSelectorSchema, ScaleTimerCommandSchema),
-  SetGroupBrewActions: tupleVariant('SetGroupBrewActions', u8(), BrewActionsSchema)
+  SetGroupBrewActions: tupleVariant('SetGroupBrewActions', u8(), BrewActionsSchema),
+  SetPreventStartOnEmptyTank: newtypeVariant('SetPreventStartOnEmptyTank', bool()),
+  SetAllowContinueOnEmptyTank: newtypeVariant('SetAllowContinueOnEmptyTank', bool()),
+  SetTankConfiguration: tupleVariant('SetTankConfiguration', u8(), TankConfigurationSchema)
 });
 
 export const QueryOutcomeSchema = enumType('QueryOutcome', {

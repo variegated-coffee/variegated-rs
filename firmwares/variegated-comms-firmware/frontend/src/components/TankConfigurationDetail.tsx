@@ -43,6 +43,33 @@ export const TankConfigurationDetail = ({
         </ReadingGroup>
       </ConfigurationSection>
 
+      <ConfigurationSection title="Advanced settings">
+        {/*
+          The interlock thresholds live here rather than on the machine's own panel:
+          MENU-STRUCTURE.md section 5 keeps interlock numbers off four buttons, with a
+          dry-fired element at the far end of the mistake. The switch that turns the guard on
+          *is* a panel row -- whether a machine is fed from a tank can change without
+          rebuilding it, and a number describing how that tank reads cannot.
+        */}
+        <SettingRow
+          title="Level thresholds"
+          description="Where this tank counts as empty, and where it starts warning"
+          configured={
+            tankConfig.empty_threshold !== null && tankConfig.empty_threshold !== undefined
+          }
+          onEdit={() => onNavigateToParameter('tank_thresholds')}
+        />
+        <div style={{ marginTop: '0.75rem' }}>
+          <ReadingGroup>
+            <Reading
+              label="Empty below"
+              value={optionalValue(tankConfig.empty_threshold, 0)}
+              unit={optionalUnit(tankConfig.empty_threshold, '%')}
+            />
+          </ReadingGroup>
+        </div>
+      </ConfigurationSection>
+
       <ConfigurationSection title="Sensor filtering">
         <SettingRow
           title="Water level Kalman filter"

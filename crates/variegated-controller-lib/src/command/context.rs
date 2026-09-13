@@ -31,8 +31,8 @@ use variegated_controller_types::timezone::TimezoneSetting;
 use variegated_controller_types::wifi::StoredWifiCredentials;
 use variegated_controller_types::{
     BoilerIndex, CommsStatus, GroupIndex, HeatingElementContentionStrategy, MachineCommand,
-    MachineMode, PumpConfiguration, ScaleSelector, SteamWandIndex, StorageCommand, ValveOpenType,
-    WaterDispersalPumpStrategy, WaterTapIndex,
+    MachineMode, PumpConfiguration, ScaleSelector, SteamWandIndex, StorageCommand,
+    TankConfiguration, TankIndex, ValveOpenType, WaterDispersalPumpStrategy, WaterTapIndex,
 };
 use variegated_log::{log_error, log_info, log_warn};
 
@@ -518,6 +518,44 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
         }
     }
 
+    /// Where a refusal goes on a machine with somewhere to say it.
+    ///
+    /// **A channel rather than a `Watch`, unlike [`Self::identify_publisher`].** A refusal is an
+    /// event, and two of them are two things worth saying; a second Identify arriving mid-flash
+    /// should extend the first rather than queue behind it, which is exactly what a `Watch`
+    /// does and exactly what a refusal must not do.
+    ///
+    /// `None` on a machine with no panel to draw one, in which case a refusal is logged and not
+    /// announced -- which is what every machine did before this existed.
+    fn refusal_sender(
+        &self,
+    ) -> Option<Sender<'a, Self::ChannelM, crate::command::shot::RefusalReason, 2>>;
+
+    /// Log that an interlock refused something, and announce it where there is a panel.
+    ///
+    /// **Both in one call so that no site can do one without the other.** The log line is for
+    /// diagnosis after the fact; the notice is for the person standing at the machine wondering
+    /// why the button did nothing. A refusal that reaches only the first is the silent dead
+    /// button this exists to end -- and until now that was every refusal the machine made.
+    fn note_refusal(
+        &mut self,
+        interlock: &'static str,
+        reason: crate::command::shot::RefusalReason,
+    ) {
+        variegated_log::emit_event(
+            variegated_controller_types::debug::DebugEvent::InterlockTripped {
+                interlock: variegated_controller_types::debug::name(interlock),
+            },
+        );
+        if let Some(sender) = self.refusal_sender() {
+            // `try_send` rather than an awaited send: this runs on the control loop, which must
+            // not block on a display. A full queue means refusals are already waiting to be
+            // read, and dropping the newest is the right loss -- the panel is still showing the
+            // one before it, which says the same thing.
+            let _ = sender.try_send(reason);
+        }
+    }
+
     /// `SetGroupPumpConfiguration`.
     async fn set_group_pump_configuration(&mut self, index: GroupIndex, config: PumpConfiguration);
     /// `SetWaterTapPumpConfiguration`.
@@ -530,6 +568,12 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
     async fn set_heating_element_contention_strategy(&mut self, strategy: HeatingElementContentionStrategy);
     /// `SetWaterDispersalPumpStrategy`.
     async fn set_water_dispersal_pump_strategy(&mut self, index: WaterTapIndex, strategy: WaterDispersalPumpStrategy);
+    /// `SetPreventStartOnEmptyTank`. Meaningless on a machine with no tank.
+    async fn set_prevent_start_on_empty_tank(&mut self, enabled: bool);
+    /// `SetAllowContinueOnEmptyTank`. Likewise.
+    async fn set_allow_continue_on_empty_tank(&mut self, enabled: bool);
+    /// `SetTankConfiguration`. Likewise, and the index names a tank that may not exist.
+    async fn set_tank_configuration(&mut self, index: TankIndex, config: TankConfiguration);
 
     // ---- The dispatcher ---------------------------------------------------------------
 
@@ -770,6 +814,17 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
             }
             MachineCommand::SetWaterDispersalPumpStrategy(index, strategy) => {
                 self.set_water_dispersal_pump_strategy(index, strategy).await
+            }
+
+            // ---- The empty-tank interlock ----
+            MachineCommand::SetPreventStartOnEmptyTank(enabled) => {
+                self.set_prevent_start_on_empty_tank(enabled).await
+            }
+            MachineCommand::SetAllowContinueOnEmptyTank(enabled) => {
+                self.set_allow_continue_on_empty_tank(enabled).await
+            }
+            MachineCommand::SetTankConfiguration(index, config) => {
+                self.set_tank_configuration(index, config).await
             }
 
             // ---- The rest ----

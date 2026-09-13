@@ -299,7 +299,24 @@ use crate::Status;
 ///   `UPLINK_SCHEMA_VERSION` to 3 — three independent version spaces guarding three different
 ///   artifacts, the wire, the card and the uplink, that only happen to move together here, as
 ///   the `0x94` entry records.
-pub const DEBUG_PROTOCOL_VERSION: u8 = 0x9B;
+/// - `0x9C` — the empty-tank interlock became settable. [`crate::MachineCommand`] gained
+///   `SetPreventStartOnEmptyTank`, `SetAllowContinueOnEmptyTank` and `SetTankConfiguration`, all
+///   appended.
+///
+///   The ordinary device-inbound append, like `0x99`'s `SetTimezone` half, and it carries no
+///   secret. What a mismatch costs here is a safety interlock that cannot be switched on from the
+///   web — and the machine it cannot be switched on for is one that will pump a dry tank, so it is
+///   mandatory device-inbound all the same.
+///
+///   **Nothing on the status path changed**, so unlike `0x9A` and `0x9B` there is no desync risk
+///   outbound: `Status` and `Configuration` are byte-identical to `0x9B`.
+///
+///   Touches **no stored settings blob**, and that was chosen rather than stumbled into. All three
+///   fields already existed in `MachineConfiguration` and `TankConfiguration`, so this adds no
+///   field and resets nothing — the trap `0x90` and `0x93` fell into. `UPLINK_SCHEMA_VERSION`
+///   stays at 3 for the related reason: `MachineCommand` is not an uplink root, and
+///   `Configuration`'s shape is unchanged.
+pub const DEBUG_PROTOCOL_VERSION: u8 = 0x9C;
 
 /// Maximum number of counters or indicators carried in one sample frame.
 ///

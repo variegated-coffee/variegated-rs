@@ -51,6 +51,7 @@ pub mod rows;
 pub mod scale_calibration;
 pub mod tree;
 pub mod view;
+pub mod water;
 
 pub use machine::{
     MenuEffect, MenuIntent, MenuMachine, MenuOutcome, PanelSetting, Refusal, MAX_EFFECTS,
@@ -58,6 +59,7 @@ pub use machine::{
 pub use profile::{EditorAction, Machine, MenuProfile};
 pub use rows::{geometry_for, resolve, RowRef, RowSet, MAX_MENU_ROWS};
 pub use scale_calibration::ScaleCalibration;
+pub use water::tank_present;
 pub use view::{
     EditorView, MenuRowView, MenuScreen, OwnedMenuRowView, OwnedMenuScreen, MAX_VISIBLE_ROWS,
 };

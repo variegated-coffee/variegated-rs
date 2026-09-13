@@ -637,5 +637,26 @@
       },
       "TareAndStart"
     ]
+  },
+  {
+    "SetPreventStartOnEmptyTank": true
+  },
+  {
+    "SetAllowContinueOnEmptyTank": false
+  },
+  {
+    "SetTankConfiguration": [
+      0,
+      {
+        "low_level_warning_threshold": 35,
+        "water_level_sensor_kalman_parameters": {
+          "process_noise": 0.01,
+          "measurement_noise": 0.25,
+          "estimated_error": 1.5,
+          "posterior_estimate": 42.0
+        },
+        "empty_threshold": 12
+      }
+    ]
   }
 ]

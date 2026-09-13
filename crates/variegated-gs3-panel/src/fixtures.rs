@@ -577,6 +577,18 @@ pub fn overlay_refused_over_a_shot() -> PanelView<'static> {
     view
 }
 
+/// A water operation refused because the supply tank is empty.
+///
+/// The interlock's own wording, from `menu::notice_panel_line`, for the reason the two above
+/// give: a fixture carrying a paraphrase lets a real overrun through. Shorter than
+/// `NOTHING ON THE SCALE`, so it is the geometry properties' easy case -- it is here because
+/// this is the refusal a machine actually makes in normal use, not because it is the tightest.
+pub fn overlay_refused_tank_empty() -> PanelView<'static> {
+    let mut view = idle_ready();
+    view.overlay = Some(Overlay::Refused { line: "TANK EMPTY" });
+    view
+}
+
 /// Idle with the steam valve open.
 pub fn overlay_activity() -> PanelView<'static> {
     let mut view = idle_ready();
@@ -606,7 +618,7 @@ pub fn overlay_identify() -> PanelView<'static> {
 pub fn all<'a>(
     trace: &'a ShotTrace,
     aborted: &'a ShotTrace,
-) -> [(&'static str, PanelView<'a>); 26] {
+) -> [(&'static str, PanelView<'a>); 27] {
     [
         ("6.1-off", off()),
         ("6.1-standby", standby()),
@@ -637,6 +649,7 @@ pub fn all<'a>(
             overlay_refused_nothing_on_scale(),
         ),
         ("overlay-refused-over-a-shot", overlay_refused_over_a_shot()),
+        ("overlay-refused-tank-empty", overlay_refused_tank_empty()),
     ]
 }
 

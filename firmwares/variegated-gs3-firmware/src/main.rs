@@ -1289,6 +1289,27 @@ static BLUETOOTH_SCAN_CHANNEL: StaticCell<Channel<SyncSendRawMutex, u16, 2>> = S
 /// what arrives here is a handful of deliberate gestures rather than a report stream. A
 /// deeper queue would only let a backlog build that the user has stopped waiting for.
 static INPUT_COMMAND_CHANNEL: Channel<SyncSendRawMutex, InputCommand, 4> = Channel::new();
+/// Refused water operations, filled by the controller and drained by `button_controller_task`,
+/// which turns each into the `Notice` both displays already draw.
+///
+/// A plain `static` for `INPUT_COMMAND_CHANNEL`'s reason: `Channel::new()` is `const`, so both
+/// ends reach it without a parameter on either task signature -- and the button task is the one
+/// that owns `Notice`, so this is the shortest path from a refusal to a panel.
+///
+/// **This is the path that did not exist.** A refusal stores nothing, so it produces no `Status`
+/// change for a display to notice; until now the only refusal a panel could announce was one the
+/// button task decided for itself, which left a brew refused by the controller -- or by a
+/// routine, or by the web -- looking exactly like a broken button.
+///
+/// Depth 2, not `INPUT_COMMAND_CHANNEL`'s 4. A refusal is one answer to one gesture rather than
+/// a batched turn of a dial, and a deeper queue would only replay refusals the operator has
+/// stopped waiting for. `note_refusal` drops the newest when it is full, which is the right
+/// loss: the panel is still showing the one before it, and it says the same thing.
+static REFUSAL_CHANNEL: Channel<
+    SyncSendRawMutex,
+    variegated_controller_lib::command::shot::RefusalReason,
+    2,
+> = Channel::new();
 static WIFI_STORE: StaticCell<WifiStoreMutex> = StaticCell::new();
 static SHOT_UPLOAD_STORE: StaticCell<ShotUploadStoreMutex> = StaticCell::new();
 static TIMEZONE_STORE: StaticCell<TimezoneStoreMutex> = StaticCell::new();
@@ -3377,6 +3398,8 @@ async fn main_task(
         schedule_store_ref,
         bluetooth_store_ref,
         Some(bluetooth_scan_channel.sender()),
+        // Where a refused water operation goes, for the button task to turn into a `Notice`.
+        Some(REFUSAL_CHANNEL.sender()),
         wifi_store_ref,
         Some(wifi_provisioning_channel.sender()),
         Some(wifi_credentials_watch.sender()),

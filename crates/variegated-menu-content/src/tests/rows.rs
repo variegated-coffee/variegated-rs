@@ -19,6 +19,78 @@ fn with_calibration(calibration: ScaleCalibration) -> super::fixtures::Shape {
     shape
 }
 
+/// A shape whose only interesting property is whether it is fed from a tank.
+///
+/// Built by varying one answer on the populated shape rather than by reaching for the `no tank`
+/// fixture, for [`with_calibration`]'s reason: two row sets are only comparable if everything
+/// else about them is identical.
+fn with_tank(present: bool) -> super::fixtures::Shape {
+    let mut shape = shapes().swap_remove(0);
+    shape.set_tank_present(present);
+    shape
+}
+
+/// The `Water` row disappears on a machine with no tank, and takes nothing with it.
+///
+/// **Deliberately not asserted the way the calibration pair is.** That test compares
+/// `&full[..short.len()]` against `short`, which holds only because the calibration rows are
+/// *last* in their table -- a hidden suffix leaves a prefix. `Water` sits in the middle of
+/// `Settings`, so the surviving rows are not a prefix of the full set and that comparison would
+/// fail for the right reason.
+///
+/// What is asserted instead is the stronger property the crate advertises in
+/// [`a_hidden_row_does_not_have_to_be_last`]: every surviving reference still names the row it
+/// named. That is what a renumbering bug would break, and a length check alone would not catch
+/// it -- the list would be the right length with the wrong rows in it.
+#[test]
+fn the_water_rows_vanish_without_a_tank() {
+    let fed = with_tank(true);
+    let plumbed = with_tank(false);
+
+    for profile in [MenuProfile::GS3, MenuProfile::for_machine(Machine::Silvia)] {
+        let full = rows(MenuId::Settings, &fed.data(), &profile);
+        let short = rows(MenuId::Settings, &plumbed.data(), &profile);
+
+        assert_eq!(
+            short.len() + 1,
+            full.len(),
+            "exactly one row -- the way into the water submenu -- should have gone"
+        );
+
+        // Every reference that survived still names the row it named. This is the claim a
+        // length check cannot make.
+        for reference in short.iter() {
+            assert!(
+                full.contains(reference),
+                "hiding the water row renumbered a row around it"
+            );
+        }
+
+        // And nothing that needs a tank is left behind on a machine without one.
+        for reference in short.iter() {
+            if let RowRef::Item(position) = reference {
+                let kind = crate::tree::fixed_items(MenuId::Settings)[*position as usize].kind;
+                assert!(!kind.needs_tank(), "a tank row survived on a machine with no tank");
+            }
+        }
+
+        // The submenu offers nothing it cannot honour, so a frame opened directly -- by a stale
+        // stack, or by a panel that remembers where it was -- is harmless rather than wrong.
+        //
+        // **Not `is_empty()`, and the difference is the Silvia.** `rows` pushes `RowRef::Back`
+        // before it filters anything, because that panel leaves a list by a `<-` row rather
+        // than by a button. So the set is empty on the GS3 and holds exactly the back row on
+        // the Silvia -- and a back row is precisely what a screen reached by a stale stack
+        // *should* still offer, since without it there would be no way out.
+        assert!(
+            rows(MenuId::Water, &plumbed.data(), &profile)
+                .iter()
+                .all(|reference| !matches!(reference, RowRef::Item(_))),
+            "the water submenu should offer no item rows on a machine with no tank"
+        );
+    }
+}
+
 /// The two calibration rows disappear where the scale cannot perform them, and the rows above
 /// keep their positions.
 ///

@@ -329,6 +329,49 @@ pub enum MachineCommand {
     /// cycle would be the same trap `SetGroupBrewControlTarget` is documented as falling
     /// into.
     SetGroupBrewActions(GroupIndex, crate::configuration::BrewActions),
+
+    /// Whether an empty supply tank refuses to start new water operations.
+    ///
+    /// **Appended, not inserted**, for the reason [`Self::ControlScaleTimer`] gives above.
+    ///
+    /// One field per command rather than the whole [`crate::MachineConfiguration`], unlike
+    /// [`Self::SetGroupBrewActions`] above -- and the difference is the point. That one guards
+    /// flags packed into a single byte, where a client knowing two of three would clear the
+    /// third on every write. These are independent scalars on a struct that also carries
+    /// `max_shot_logs` and `log_sample_decimation`, which no surface edits at all: a
+    /// whole-struct command would let any client reset those by saying nothing about them.
+    ///
+    /// Persistent, saved immediately, as [`Self::SetGroupBrewActions`] is.
+    SetPreventStartOnEmptyTank(bool),
+
+    /// Whether a *routine* already running may finish once the tank reads empty.
+    ///
+    /// **Appended, not inserted**, for the reason [`Self::ControlScaleTimer`] gives above.
+    ///
+    /// Routines only, and the narrowness is deliberate: a shot whose puck is already wet is
+    /// better finished than abandoned, which is the argument
+    /// `command::interlocks::should_block_water_operation` makes in full. It does **not** govern
+    /// the service boiler fill. Pumping from a tank that has just read empty is how the fill
+    /// pump runs dry, so a fill stops whatever this says.
+    ///
+    /// Separate from [`Self::SetPreventStartOnEmptyTank`] rather than carried alongside it, so
+    /// that each panel row writes exactly the one field it names.
+    ///
+    /// Persistent, saved immediately.
+    SetAllowContinueOnEmptyTank(bool),
+
+    /// Replace a supply tank's configuration.
+    ///
+    /// **Appended, not inserted**, for the reason [`Self::ControlScaleTimer`] gives above.
+    ///
+    /// The whole struct here, following `SetGroupPumpConfiguration` rather than the two
+    /// booleans above. Its three fields are edited on one pane, and two of them are *numbers* --
+    /// which the panel deliberately does not offer, interlock thresholds having a dry-fired
+    /// element at the far end of a mistake. So unlike the booleans there is no surface that
+    /// writes one field while ignorant of the others.
+    ///
+    /// Persistent, saved immediately.
+    SetTankConfiguration(TankIndex, crate::configuration::TankConfiguration),
 }
 
 impl MachineCommand {
@@ -407,6 +450,9 @@ impl MachineCommand {
             MachineCommand::SetGroupBrewActions(_, _) => "SetGroupBrewActions",
             MachineCommand::SetShotUploadConfig(_) => "SetShotUploadConfig",
             MachineCommand::SetShotUploadSettings(_) => "SetShotUploadSettings",
+            MachineCommand::SetPreventStartOnEmptyTank(_) => "SetPreventStartOnEmptyTank",
+            MachineCommand::SetAllowContinueOnEmptyTank(_) => "SetAllowContinueOnEmptyTank",
+            MachineCommand::SetTankConfiguration(_, _) => "SetTankConfiguration",
         }
     }
 }
@@ -491,6 +537,15 @@ impl defmt::Format for MachineCommand {
             }
             MachineCommand::IdentifyMachine => defmt::write!(f, "IdentifyMachine"),
             MachineCommand::RequestConfiguration => defmt::write!(f, "RequestConfiguration"),
+            MachineCommand::SetPreventStartOnEmptyTank(enabled) => {
+                defmt::write!(f, "SetPreventStartOnEmptyTank({})", enabled)
+            }
+            MachineCommand::SetAllowContinueOnEmptyTank(enabled) => {
+                defmt::write!(f, "SetAllowContinueOnEmptyTank({})", enabled)
+            }
+            MachineCommand::SetTankConfiguration(index, config) => {
+                defmt::write!(f, "SetTankConfiguration({}, {:?})", index, config)
+            }
         }
     }
 }
