@@ -1352,7 +1352,14 @@ impl<
         // first; the policy flags are read from the live configuration after it.
         let tank_empty = self.is_tank_empty();
         let prevent_on_empty = self.configuration.machine_config().prevent_start_on_empty_tank;
-        let allow_continue = self.configuration.machine_config().allow_continue_on_empty_tank;
+        // `false`, not the stored flag. `allow_continue_on_empty_tank` is a *routine* policy --
+        // a shot whose puck is already wet is better finished than abandoned, which is the
+        // argument `command::interlocks::should_block_water_operation` makes in full -- and a
+        // fill is not a shot. Pumping from a tank that has just read empty is precisely how the
+        // fill pump runs dry, so an in-progress fill stops on the next pass rather than being
+        // allowed to finish. The mechanism already does the right thing when handed `false`;
+        // the policy is decided here, where the word "routine" still means something.
+        let allow_continue = false;
         let fill_threshold = self.configuration.persistent.steam_boiler.fill_config
             .as_ref()
             .and_then(|cfg| cfg.fill_threshold);

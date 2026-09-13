@@ -706,4 +706,34 @@ mod tests {
             "a silent sensor must read as unsafe once a minimum is configured"
         );
     }
+
+    /// **The combination the fill path passes blocks, whatever the continue policy says.**
+    ///
+    /// `allow_continue_on_empty_tank` governs routines: a shot whose puck is already wet is
+    /// better finished than abandoned. A fill is not a shot, and pumping from a tank that has
+    /// just read empty is how the fill pump runs dry -- so `update_service_boiler_filling`
+    /// passes a literal `false` rather than the stored flag.
+    ///
+    /// **What this does and does not cover.** The call site itself is inside the controller,
+    /// which is behind the `hardware` feature and cannot be host-tested at all. What is pinned
+    /// here is the policy that argument encodes: with no routine running, an empty tank refuses
+    /// for both settings of the flag, so a fill can never inherit a routine's permission to
+    /// continue. If someone later passes the stored flag here, this test will not catch it --
+    /// the comment at the call site is the only guard against that, which is why it is a long
+    /// one.
+    #[test]
+    fn a_fill_never_continues_on_an_empty_tank() {
+        for allow_continue in [false, true] {
+            let machine = MachineConfiguration {
+                prevent_start_on_empty_tank: true,
+                allow_continue_on_empty_tank: allow_continue,
+                ..MachineConfiguration::default()
+            };
+
+            assert!(
+                should_block_water_operation(&machine, true, false),
+                "a fill is not a routine, so allow_continue={allow_continue} must not excuse it"
+            );
+        }
+    }
 }
