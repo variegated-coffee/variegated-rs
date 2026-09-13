@@ -192,6 +192,12 @@ pub struct SingleBoilerSingleGroupController<
     bluetooth_associations: BluetoothAssociations,
     bluetooth_associations_loaded: bool,
     bluetooth_scan_sender: Option<Sender<'a, ChannelM, u16, 2>>,
+    /// Where a refusal goes for a panel to announce. See `MachineCommandContext::note_refusal`.
+    ///
+    /// `None` on this machine today: its display has no notice vocabulary, so a refusal here is
+    /// logged and not drawn. The parameter exists anyway because the refusal is decided in
+    /// shared code, and a machine that grows a panel should not also have to grow a seam.
+    refusal_sender: Option<Sender<'a, ChannelM, crate::command::shot::RefusalReason, 2>>,
     bluetooth_status: BluetoothScanStatus,
     configuration_publish_pending: bool,
     bluetooth_scan_deadline: Option<Instant>,
@@ -284,6 +290,9 @@ impl<
         // milliseconds. `None` on a machine whose comms processor is not wired for it, in
         // which case scan requests are refused rather than silently dropped.
         bluetooth_scan_sender: Option<Sender<'a, ChannelM, u16, 2>>,
+        // Where a refused water operation goes, for a panel to say so. `None` on this machine:
+        // its display has no notice to draw one with.
+        refusal_sender: Option<Sender<'a, ChannelM, crate::command::shot::RefusalReason, 2>>,
         wifi_store: WifiStoreT,
         // Where an accepted `OpenWifiProvisioningWindow` goes, carrying the duration in
         // milliseconds; zero means close. `None` on a machine whose comms processor is not
@@ -371,6 +380,7 @@ impl<
             bluetooth_associations: BluetoothAssociations::default(),
             bluetooth_associations_loaded: false,
             bluetooth_scan_sender,
+            refusal_sender,
             bluetooth_status: BluetoothScanStatus::default(),
             configuration_publish_pending: false,
             bluetooth_scan_deadline: None,
@@ -1826,6 +1836,12 @@ impl<
         self.bluetooth_scan_sender
     }
 
+    fn refusal_sender(
+        &self,
+    ) -> Option<Sender<'a, Self::ChannelM, crate::command::shot::RefusalReason, 2>> {
+        self.refusal_sender
+    }
+
     type BluetoothSink = crate::settings::OwnedStore<BluetoothStoreT>;
     type WifiSink = crate::settings::OwnedStore<WifiStoreT>;
     type UploadSink = crate::settings::OwnedStore<UploadStoreT>;
@@ -1905,9 +1921,10 @@ impl<
 
     async fn start_brewing(&mut self) {
         if self.should_block_water_operation() {
-            variegated_log::emit_event(DebugEvent::InterlockTripped {
-                interlock: name("start_brewing_water_tank_low"),
-            });
+            self.note_refusal(
+                "start_brewing_water_tank_low",
+                crate::command::shot::RefusalReason::TankEmpty,
+            );
             return;
         }
         self.transition_to_state(SingleBoilerSingleGroupControllerState::Brewing).await;
@@ -1919,9 +1936,10 @@ impl<
 
     async fn start_water_tap(&mut self) {
         if self.should_block_water_operation() {
-            variegated_log::emit_event(DebugEvent::InterlockTripped {
-                interlock: name("water_tap_water_tank_low"),
-            });
+            self.note_refusal(
+                "water_tap_water_tank_low",
+                crate::command::shot::RefusalReason::TankEmpty,
+            );
             return;
         }
         self.transition_to_state(SingleBoilerSingleGroupControllerState::PumpingToWaterTap).await;

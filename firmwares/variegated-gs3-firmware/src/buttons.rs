@@ -699,6 +699,20 @@ impl ButtonEventHandler {
         self.panel_data_points = points;
     }
 
+    /// Raise a refusal the *controller* decided, from the task's drain of `REFUSAL_CHANNEL`.
+    ///
+    /// A setter rather than a direct assignment, unlike the dose refusal further down: that one
+    /// is decided inside an `impl` method and can touch the field, where this arrives in the
+    /// task function outside it. The two end at the same place, and deliberately so -- a
+    /// refusal looks the same on the panel whether the button task worked it out or the machine
+    /// did, because to the person standing there it is the same event.
+    ///
+    /// Overwrites rather than queues, for the reason the drain gives: the panel can only say one
+    /// thing at a time, and the newest refusal is the answer to the most recent press.
+    fn set_notice(&mut self, notice: crate::menu::Notice) {
+        self.notice = Some(notice);
+    }
+
     /// Apply a change to this task's own copy of a schedule row.
     ///
     /// **Applied locally as well as sent**, because the controller takes up to a status period
@@ -1742,6 +1756,30 @@ pub async fn button_controller_task(
                     defmt::warn!("Failed to send command - channel full");
                 }
             }
+        }
+
+        // Refusals from the controller, drained here for the reason the input commands above
+        // are: this loop wakes every 10 ms anyway, so the latency is imperceptible against a
+        // gesture, and the task keeps its single `select` reading as "the panel".
+        //
+        // Drained to empty rather than one per iteration, also for their reason -- but the
+        // *last* one wins rather than each in turn. Several refusals queued means several
+        // presses were refused, and they can only say one thing at a time; showing the oldest
+        // would be showing the staler answer to the same question.
+        //
+        // Unlike the dose refusal below, this one is *decided* by the controller. That is the
+        // whole point of the channel: a brew refused by a routine, or from the web, reaches a
+        // panel that never saw the gesture.
+        let mut refused = None;
+        while let Ok(reason) = crate::REFUSAL_CHANNEL.try_receive() {
+            refused = Some(reason);
+        }
+        if let Some(refusal) = refused {
+            defmt::info!("Refused: {}", refusal.reason());
+            handler.set_notice(crate::menu::Notice {
+                refusal,
+                until: Instant::now() + NOTICE_DURATION,
+            });
         }
 
         // Wait for either button interrupt or timeout for state machine updates

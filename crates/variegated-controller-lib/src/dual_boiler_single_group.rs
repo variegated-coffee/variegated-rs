@@ -196,6 +196,8 @@ pub struct DualBoilerSingleGroupController<
     // write.
     bluetooth_associations: BluetoothAssociations,
     bluetooth_scan_sender: Option<Sender<'a, ChannelM, u16, 2>>,
+    /// Where a refusal goes for a panel to announce. See `MachineCommandContext::note_refusal`.
+    refusal_sender: Option<Sender<'a, ChannelM, crate::command::shot::RefusalReason, 2>>,
     bluetooth_status: BluetoothScanStatus,
     /// Set when something folded into `Configuration` *after* the comparison in
     /// [`Self::publish_configuration_if_changed`] has changed.
@@ -396,6 +398,9 @@ impl<
         // milliseconds. `None` on a machine whose comms processor is not wired for it, in
         // which case scan requests are refused rather than silently dropped.
         bluetooth_scan_sender: Option<Sender<'a, ChannelM, u16, 2>>,
+        // Where a refused water operation goes, for a panel to say so. `None` on a machine
+        // with no display, which is then exactly as silent as every machine was before this.
+        refusal_sender: Option<Sender<'a, ChannelM, crate::command::shot::RefusalReason, 2>>,
         wifi_store: &'static Mutex<StorageM, WifiStoreT>,
         // Where an accepted `OpenWifiProvisioningWindow` goes, carrying the duration in
         // milliseconds; zero means close. `None` on a machine whose comms processor is not
@@ -494,6 +499,7 @@ impl<
             bluetooth_store: crate::settings::LockedStore(bluetooth_store),
             bluetooth_associations: BluetoothAssociations::default(),
             bluetooth_scan_sender,
+            refusal_sender,
             bluetooth_status: BluetoothScanStatus::default(),
             configuration_publish_pending: false,
             bluetooth_scan_deadline: None,
@@ -1823,7 +1829,10 @@ impl<
 
         // Validate tank status before starting routine
         if self.should_block_water_operation() {
-            variegated_log::emit_event(DebugEvent::InterlockTripped { interlock: name("run_routine_water_tank_low") });
+            self.note_refusal(
+                "run_routine_water_tank_low",
+                crate::command::shot::RefusalReason::TankEmpty,
+            );
             return;
         }
         let mut repo = self.routine_repository.lock().await;
@@ -2243,6 +2252,12 @@ impl<
         self.bluetooth_scan_sender
     }
 
+    fn refusal_sender(
+        &self,
+    ) -> Option<Sender<'a, Self::ChannelM, crate::command::shot::RefusalReason, 2>> {
+        self.refusal_sender
+    }
+
     type BluetoothSink = crate::settings::LockedStore<'static, StorageM, BluetoothStoreT>;
     type WifiSink = crate::settings::LockedStore<'static, StorageM, WifiStoreT>;
     type UploadSink = crate::settings::LockedStore<'static, StorageM, UploadStoreT>;
@@ -2326,9 +2341,10 @@ impl<
         }
 
         if self.should_block_water_operation() {
-            variegated_log::emit_event(DebugEvent::InterlockTripped {
-                interlock: name("start_brewing_water_tank_low"),
-            });
+            self.note_refusal(
+                "start_brewing_water_tank_low",
+                crate::command::shot::RefusalReason::TankEmpty,
+            );
             return;
         }
 
@@ -2359,9 +2375,10 @@ impl<
         }
 
         if self.should_block_water_operation() {
-            variegated_log::emit_event(DebugEvent::InterlockTripped {
-                interlock: name("water_tap_water_tank_low"),
-            });
+            self.note_refusal(
+                "water_tap_water_tank_low",
+                crate::command::shot::RefusalReason::TankEmpty,
+            );
             return;
         }
 

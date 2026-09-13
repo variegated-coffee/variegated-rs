@@ -518,6 +518,44 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
         }
     }
 
+    /// Where a refusal goes on a machine with somewhere to say it.
+    ///
+    /// **A channel rather than a `Watch`, unlike [`Self::identify_publisher`].** A refusal is an
+    /// event, and two of them are two things worth saying; a second Identify arriving mid-flash
+    /// should extend the first rather than queue behind it, which is exactly what a `Watch`
+    /// does and exactly what a refusal must not do.
+    ///
+    /// `None` on a machine with no panel to draw one, in which case a refusal is logged and not
+    /// announced -- which is what every machine did before this existed.
+    fn refusal_sender(
+        &self,
+    ) -> Option<Sender<'a, Self::ChannelM, crate::command::shot::RefusalReason, 2>>;
+
+    /// Log that an interlock refused something, and announce it where there is a panel.
+    ///
+    /// **Both in one call so that no site can do one without the other.** The log line is for
+    /// diagnosis after the fact; the notice is for the person standing at the machine wondering
+    /// why the button did nothing. A refusal that reaches only the first is the silent dead
+    /// button this exists to end -- and until now that was every refusal the machine made.
+    fn note_refusal(
+        &mut self,
+        interlock: &'static str,
+        reason: crate::command::shot::RefusalReason,
+    ) {
+        variegated_log::emit_event(
+            variegated_controller_types::debug::DebugEvent::InterlockTripped {
+                interlock: variegated_controller_types::debug::name(interlock),
+            },
+        );
+        if let Some(sender) = self.refusal_sender() {
+            // `try_send` rather than an awaited send: this runs on the control loop, which must
+            // not block on a display. A full queue means refusals are already waiting to be
+            // read, and dropping the newest is the right loss -- the panel is still showing the
+            // one before it, which says the same thing.
+            let _ = sender.try_send(reason);
+        }
+    }
+
     /// `SetGroupPumpConfiguration`.
     async fn set_group_pump_configuration(&mut self, index: GroupIndex, config: PumpConfiguration);
     /// `SetWaterTapPumpConfiguration`.

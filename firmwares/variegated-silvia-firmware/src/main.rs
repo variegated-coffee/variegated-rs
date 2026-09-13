@@ -1567,6 +1567,10 @@ async fn main_task(spawner: Spawner) -> ! {
         machine_definition,
         bluetooth_store,
         Some(bluetooth_scan_channel.sender()),
+        // No refusal sink: this machine's display has no notice vocabulary to draw one with, so
+        // a refused water operation is logged and not announced -- which is what it did before.
+        // It has no tank either, so the interlock that would raise one cannot fire here.
+        None,
         wifi_store,
         Some(wifi_provisioning_channel.sender()),
         Some(wifi_credentials_watch.sender()),

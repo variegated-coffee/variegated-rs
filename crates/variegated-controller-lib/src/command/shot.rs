@@ -77,23 +77,46 @@ pub fn delete_shot_log<M: RawMutex>(
 /// `group_index` here, because both machines have exactly one group and the check was written
 /// twice.
 ///
-/// Why a dose cannot be taken from a scale reading.
+/// Why the machine refused something the operator asked it for.
+///
+/// # Why it widened rather than gaining a neighbour
+///
+/// This was `DoseRefusal`, and answered one question: why a dose could not be taken from a
+/// reading. The empty-tank interlock needed the same thing -- a way to *say* it had refused --
+/// and the panel that draws these had already argued the point in `Notice`'s own doc comment:
+/// the decision and the wording are genuinely different concerns, but they are not two
+/// *vocabularies*, and a parallel enum would be one more mapping to keep in step for nothing.
+///
+/// # Why it is still in `shot`
+///
+/// Because moving it would be churn this change does not need, not because this is where it
+/// belongs. If this module is ever split, this type goes with the refusals rather than with the
+/// shot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum DoseRefusal {
+pub enum RefusalReason {
     /// Nothing is reporting a weight: no scale paired, or one that has stopped answering.
     NoReading,
     /// A scale is reporting, and reporting nothing on it.
     NothingOnScale,
+    /// The supply tank read empty, so a brew, a routine or a tap pull was refused.
+    ///
+    /// **One variant for all three, not one each.** The operator knows which button they just
+    /// pressed; what they do not know is why nothing happened, and that answer is the same
+    /// whichever it was. The debug bus still tells the three apart -- `start_brewing_`,
+    /// `water_tap_` and `run_routine_water_tank_low` -- which is where the distinction is
+    /// actually worth having.
+    TankEmpty,
 }
 
-impl DoseRefusal {
+impl RefusalReason {
     /// A phrase for a log line. Panels word this themselves; they have a width budget and a
     /// house style, and neither is this crate's business.
     pub const fn reason(self) -> &'static str {
         match self {
-            DoseRefusal::NoReading => "no scale reading to take",
-            DoseRefusal::NothingOnScale => "the scale reads nothing on it",
+            RefusalReason::NoReading => "no scale reading to take",
+            RefusalReason::NothingOnScale => "the scale reads nothing on it",
+            RefusalReason::TankEmpty => "the supply tank is empty",
         }
     }
 }
@@ -112,11 +135,11 @@ impl DoseRefusal {
 ///
 /// NaN is refused too, by falling through the comparison: `NaN <= 0.0` is false, so it is
 /// caught by the `is_finite` guard rather than stored as a dose no arithmetic can use.
-pub fn dose_refusal(weight: Option<variegated_controller_types::WeightType>) -> Option<DoseRefusal> {
+pub fn dose_refusal(weight: Option<variegated_controller_types::WeightType>) -> Option<RefusalReason> {
     match weight {
-        None => Some(DoseRefusal::NoReading),
-        Some(grams) if !grams.is_finite() => Some(DoseRefusal::NoReading),
-        Some(grams) if grams <= 0.0 => Some(DoseRefusal::NothingOnScale),
+        None => Some(RefusalReason::NoReading),
+        Some(grams) if !grams.is_finite() => Some(RefusalReason::NoReading),
+        Some(grams) if grams <= 0.0 => Some(RefusalReason::NothingOnScale),
         Some(_) => None,
     }
 }
@@ -460,10 +483,10 @@ mod tests {
     /// negative dose through.
     #[test]
     fn a_dose_is_refused_when_there_is_nothing_to_weigh() {
-        assert_eq!(dose_refusal(None), Some(DoseRefusal::NoReading));
-        assert_eq!(dose_refusal(Some(0.0)), Some(DoseRefusal::NothingOnScale));
-        assert_eq!(dose_refusal(Some(-0.1)), Some(DoseRefusal::NothingOnScale));
-        assert_eq!(dose_refusal(Some(-12.0)), Some(DoseRefusal::NothingOnScale));
+        assert_eq!(dose_refusal(None), Some(RefusalReason::NoReading));
+        assert_eq!(dose_refusal(Some(0.0)), Some(RefusalReason::NothingOnScale));
+        assert_eq!(dose_refusal(Some(-0.1)), Some(RefusalReason::NothingOnScale));
+        assert_eq!(dose_refusal(Some(-12.0)), Some(RefusalReason::NothingOnScale));
 
         assert_eq!(dose_refusal(Some(18.5)), None);
         // The smallest reading a scale in this tree can report is still a dose. Refusing a
@@ -476,8 +499,8 @@ mod tests {
     /// from it, which is the kind of value that is far easier to refuse than to trace.
     #[test]
     fn a_dose_is_refused_for_a_reading_that_is_not_a_number() {
-        assert_eq!(dose_refusal(Some(f32::NAN)), Some(DoseRefusal::NoReading));
-        assert_eq!(dose_refusal(Some(f32::INFINITY)), Some(DoseRefusal::NoReading));
+        assert_eq!(dose_refusal(Some(f32::NAN)), Some(RefusalReason::NoReading));
+        assert_eq!(dose_refusal(Some(f32::INFINITY)), Some(RefusalReason::NoReading));
     }
 
     /// The controller applies the same rule the panel does, so a dose of zero cannot be
