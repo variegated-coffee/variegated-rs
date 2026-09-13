@@ -154,6 +154,47 @@ impl crate::command::ConfigurationAccess for DualBoilerSingleGroupConfiguration 
             }
         }
     }
+
+    fn machine_config(&self) -> &variegated_controller_types::MachineConfiguration {
+        &self.persistent.machine
+    }
+
+    fn machine_config_mut(&mut self) -> &mut variegated_controller_types::MachineConfiguration {
+        &mut self.persistent.machine
+    }
+
+    /// One tank on this machine, so only index 0 resolves.
+    fn tank_config(
+        &self,
+        index: variegated_controller_types::TankIndex,
+    ) -> Option<&variegated_controller_types::TankConfiguration> {
+        match index {
+            0 => Some(&self.persistent.tank),
+            _ => None,
+        }
+    }
+
+    fn tank_config_mut(
+        &mut self,
+        index: variegated_controller_types::TankIndex,
+    ) -> Option<&mut variegated_controller_types::TankConfiguration> {
+        match index {
+            0 => Some(&mut self.persistent.tank),
+            _ => None,
+        }
+    }
+
+    /// Brew boiler at 0, steam boiler at 1 -- the same order `boiler_control_state_mut` uses.
+    fn boiler_config(
+        &self,
+        index: BoilerIndex,
+    ) -> Option<&variegated_controller_types::BoilerConfiguration> {
+        match index {
+            0 => Some(&self.persistent.brew_boiler),
+            1 => Some(&self.persistent.steam_boiler),
+            _ => None,
+        }
+    }
 }
 
 impl<'a> Value<'a> for DualBoilerSingleGroupPersistentConfiguration {
@@ -508,5 +549,103 @@ impl Default for DualBoilerSingleGroupConfiguration {
             },
             persistent,
         }
+    }
+}
+
+/// What this machine ships with, and what the interlocks make of it.
+///
+/// These run on the host, which is the point: the controller that reads these values is behind
+/// the `hardware` feature and cannot be tested at all, so the defaults and the resolvers are
+/// where the coverage has to live. See the module docs for why this file is ungated.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::command::interlocks::{is_boiler_level_safe, should_block_water_operation};
+    use crate::command::ConfigurationAccess;
+
+    const BREW: BoilerIndex = 0;
+    const STEAM: BoilerIndex = 1;
+
+    /// **The brew boiler must never gain a dry-fire minimum, and this is why.**
+    ///
+    /// No level sensor is fitted to it -- the GS3 builds exactly two `Fdc1004Sensor`s, for the
+    /// steam boiler and the tank -- so `get_water_level` is `None` forever. And
+    /// `is_boiler_level_safe` treats a silent sensor as unsafe whenever a minimum is configured,
+    /// which is correct and is exactly what makes a minimum here fatal: it would clamp brew
+    /// heating to zero on every pass and the machine would never brew hot again.
+    ///
+    /// One keystroke away, and nothing else in the tree would catch it.
+    #[test]
+    fn the_gs3_brew_boiler_has_no_level_sensor_and_must_not_gain_a_minimum() {
+        let config = DualBoilerSingleGroupConfiguration::default();
+        let brew = config.boiler_config(BREW).expect("the brew boiler resolves");
+
+        assert!(
+            brew.minimum_safe_level.is_none(),
+            "the brew boiler has no level sensor, so a minimum here stops it heating forever"
+        );
+        assert!(
+            is_boiler_level_safe(None, brew),
+            "a boiler with no level sensor must still be allowed to heat"
+        );
+    }
+
+    /// **A dry-fire minimum must never sit above the level that starts a fill.**
+    ///
+    /// Above it opens a window where the boiler refuses to heat *and* refuses to fill, with
+    /// nothing to close it. Pinning the relation rather than the number, so choosing a different
+    /// threshold later cannot reopen the window by accident.
+    #[test]
+    fn a_dry_fire_minimum_never_exceeds_the_fill_threshold() {
+        let config = DualBoilerSingleGroupConfiguration::default();
+
+        for index in [BREW, STEAM] {
+            let boiler = config.boiler_config(index).expect("both boilers resolve");
+            let fill_threshold = boiler.fill_config.as_ref().and_then(|fill| fill.fill_threshold);
+            if let (Some(minimum), Some(fill)) = (boiler.minimum_safe_level, fill_threshold) {
+                assert!(
+                    minimum <= fill,
+                    "boiler {index} stops heating at {minimum}% but only starts filling at \
+                     {fill}%, which is a window nothing closes"
+                );
+            }
+        }
+    }
+
+    /// **The stored threshold is what the interlock reads.**
+    ///
+    /// The regression test for the actual defect: the controller used to answer this from a copy
+    /// cloned out of `Default` at construction, so a threshold written to flash never reached the
+    /// guard. Nothing in the suite would have noticed, because the policy function it feeds was
+    /// fully covered and entirely correct.
+    #[test]
+    fn the_stored_tank_threshold_is_what_the_interlock_reads() {
+        let mut config = DualBoilerSingleGroupConfiguration::default();
+
+        config.tank_config_mut(0).expect("the tank resolves").empty_threshold = Some(35);
+
+        assert_eq!(
+            config.tank_config(0).and_then(|tank| tank.empty_threshold),
+            Some(35),
+            "the resolver answered with something other than what was stored"
+        );
+        assert!(config.tank_config(1).is_none(), "this machine has one tank");
+    }
+
+    /// What ships today: the guard is off and no threshold is configured.
+    ///
+    /// Two independent reasons the interlock cannot fire, either of which alone would disable
+    /// it. Pinned so that turning it on is a visible change to this test rather than a quiet
+    /// edit to a defaults block.
+    #[test]
+    fn the_shipped_empty_tank_defaults_are_currently_off() {
+        let config = DualBoilerSingleGroupConfiguration::default();
+
+        assert!(!config.machine_config().prevent_start_on_empty_tank);
+        assert_eq!(config.tank_config(0).and_then(|tank| tank.empty_threshold), None);
+        assert!(
+            !should_block_water_operation(config.machine_config(), true, false),
+            "with the feature off, even an empty tank must not block"
+        );
     }
 }

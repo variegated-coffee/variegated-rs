@@ -20,7 +20,7 @@ use variegated_hal::{Boiler, Group, WaterTap, Tank, PeripheralRegistry};
 #[cfg(feature = "pwm-steam-valve")]
 use variegated_hal::SteamWand;
 use variegated_hal::machine_mechanism::dual_boiler_mechanism::DualBoilerFillMechanism;
-use variegated_controller_types::{BoilerConfiguration, BoilerControlMode, BoilerIndex, BoilerStatus, SteamWandIndex, ValveOpenType, WaterTapIndex, BrewStatus, CommsStatus, Configuration, DutyCycleType, FillConfiguration, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, PidParameters, GroupIndex, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, Output, PumpOutput, RoutineIndex, Status, StorageCommand, WaterLevelType, WaterDispersalPumpStrategy, WaterTapStatus, TankConfiguration, TankStatus, RoutineParameters, MachineMode, OutputVolumeType};
+use variegated_controller_types::{BoilerControlMode, BoilerIndex, BoilerStatus, SteamWandIndex, ValveOpenType, WaterTapIndex, BrewStatus, CommsStatus, Configuration, DutyCycleType, FillConfiguration, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, PidParameters, GroupIndex, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, Output, PumpOutput, RoutineIndex, Status, StorageCommand, WaterLevelType, WaterDispersalPumpStrategy, WaterTapStatus, TankStatus, RoutineParameters, MachineMode, OutputVolumeType};
 use variegated_controller_types::MachineDefinition;
 // `ValveOpenType` is imported unconditionally above: the shared dispatcher names it in
 // `set_steam_valve_openness`, which exists in every build even on a machine whose steam
@@ -30,6 +30,7 @@ use variegated_controller_types::SteamWandStatus;
 use crate::command;
 use crate::command::pump::{PumpLoopContext, PumpQuantity};
 use crate::command::MachineCommandContext;
+use crate::command::ConfigurationAccess;
 use crate::routine::{RoutineExecutionContext, RoutineRepository};
 use variegated_controller_types::DualBoilerSingleGroupControllerBoilers::{BrewBoiler, SteamBoiler};
 use variegated_controller_types::SingleGroupControllerGroups::SingleGroup;
@@ -119,15 +120,17 @@ pub struct DualBoilerSingleGroupController<
     // Configuration and storage
     configuration_store: &'static Mutex<StorageM, SettingsStoreT>,
     configuration: DualBoilerSingleGroupConfiguration,
-    machine_config: MachineConfiguration,
-    tank_config: TankConfiguration,
-    // No `group_config` or `water_tap_config` field. The live values are in
-    // `self.configuration` and reach the rest of the system through
-    // `insert_group_configuration` / `insert_water_tap_configuration`. A copy cloned out at
-    // construction would be a snapshot frozen at boot, and a stale copy of a configuration
-    // is worse than no copy -- it reads like the real thing.
-    brew_boiler_config: BoilerConfiguration,
-    steam_boiler_config: BoilerConfiguration,
+    // No `machine_config`, `tank_config`, `brew_boiler_config`, `steam_boiler_config`,
+    // `group_config` or `water_tap_config` field. The live values are in `self.configuration`,
+    // which the control loop refreshes from flash every pass, and every reader reaches them
+    // through `crate::command::ConfigurationAccess`. A copy cloned out at construction would be
+    // a snapshot frozen at boot, and a stale copy of a configuration is worse than no copy --
+    // it reads like the real thing.
+    //
+    // The first two of those went years ago for this reason. The other four outlasted them and
+    // were worse: they fed the empty-tank interlock, the over-temperature and over-pressure
+    // clamps and the dry-fire check, so three independent safety systems were reading boot
+    // defaults while a comment two lines above claimed flash would override them.
 
     // Component-based state tracking
     brew_boiler_enabled: bool,
@@ -435,15 +438,10 @@ impl<
             (),
         >,
     ) -> Self {
-        // Create configuration objects from persistent config defaults
-        // These will be overridden when the persistent config is loaded from flash
-        let default_persistent = DualBoilerSingleGroupPersistentConfiguration::default();
-
-        // Simply clone the nested configurations from the default persistent config
-        let machine_config = default_persistent.machine.clone();
-        let brew_boiler_config = default_persistent.brew_boiler.clone();
-        let steam_boiler_config = default_persistent.steam_boiler.clone();
-        let tank_config = default_persistent.tank.clone();
+        // No configuration is cloned out here any more. The comment that used to sit on those
+        // clones said they "will be overridden when the persistent config is loaded from
+        // flash", and that was simply false: the flash load writes `self.configuration`, which
+        // these copies were never refreshed from. Everything reads the live value now.
 
         // Initialize steam wand from ephemeral configuration
         #[cfg(feature = "pwm-steam-valve")]
@@ -483,10 +481,6 @@ impl<
             configuration: DualBoilerSingleGroupConfiguration::default(),
 //            persistent_configuration: DualBoilerSingleGroupPersistentConfiguration::default(),
 //            ephemeral_configuration: DualBoilerSingleGroupEphemeralConfiguration::default(),
-            machine_config,
-            tank_config,
-            brew_boiler_config,
-            steam_boiler_config,
             brew_boiler_enabled: true,
             steam_boiler_enabled: true,
             group_brewing: false,
@@ -978,8 +972,17 @@ impl<
         let mut brew_demand = brew_pid_out.out.max(0.0);
         self.last_brew_boiler_output = brew_demand;
 
+        // The boiler's limits, from the live configuration rather than a copy of it. Taken as
+        // values up front because the sensor reads below need `&mut self.brew_boiler`, which
+        // cannot coexist with a borrow of `self.configuration`.
+        let (configured_max_temperature, configured_max_pressure) = self
+            .configuration
+            .boiler_config(BrewBoiler.as_index())
+            .map(|cfg| (cfg.max_temperature, cfg.max_pressure))
+            .unwrap_or((None, None));
+
         // Safety check: disable heating if temperature exceeds maximum
-        if let Some(max_temp) = self.brew_boiler_config.max_temperature {
+        if let Some(max_temp) = configured_max_temperature {
             if let Some(current_temp) = self.brew_boiler.get_temperature() {
                 if current_temp >= max_temp {
                     // No interpolated reading: this fires on every iteration of a
@@ -997,7 +1000,7 @@ impl<
         }
 
         // Safety check: disable heating if pressure exceeds maximum
-        if let Some(max_pressure) = self.brew_boiler_config.max_pressure {
+        if let Some(max_pressure) = configured_max_pressure {
             if let Some(current_pressure) = self.brew_boiler.get_pressure() {
                 if current_pressure >= max_pressure {
                     // Constant text, for the reason given on the temperature
@@ -1010,7 +1013,12 @@ impl<
 
         // Dry-run protection: disable heating if water level too low
         let brew_boiler_level = self.brew_boiler.get_water_level();
-        if !command::interlocks::is_boiler_level_safe(brew_boiler_level, &self.brew_boiler_config) {
+        let brew_level_safe = match self.configuration.boiler_config(BrewBoiler.as_index()) {
+            Some(cfg) => command::interlocks::is_boiler_level_safe(brew_boiler_level, cfg),
+            // A boiler this machine does not have cannot be dry-fired.
+            None => true,
+        };
+        if !brew_level_safe {
             //log_warn!("Brew boiler heating disabled: water level below minimum safe level");
             brew_demand = 0.0;
         }
@@ -1053,8 +1061,15 @@ impl<
         let mut steam_demand = steam_pid_out.out.max(0.0);
         self.last_steam_boiler_output = steam_demand;
 
+        // As on the brew boiler: values up front, so the sensor reads can borrow mutably.
+        let (configured_max_temperature, configured_max_pressure) = self
+            .configuration
+            .boiler_config(SteamBoiler.as_index())
+            .map(|cfg| (cfg.max_temperature, cfg.max_pressure))
+            .unwrap_or((None, None));
+
         // Safety check: disable heating if temperature exceeds maximum
-        if let Some(max_temp) = self.steam_boiler_config.max_temperature {
+        if let Some(max_temp) = configured_max_temperature {
             if let Some(current_temp) = self.steam_boiler.get_temperature() {
                 if current_temp >= max_temp {
                     // Constant text, for the reason given on the brew boiler's
@@ -1066,7 +1081,7 @@ impl<
         }
 
         // Safety check: disable heating if pressure exceeds maximum
-        if let Some(max_pressure) = self.steam_boiler_config.max_pressure {
+        if let Some(max_pressure) = configured_max_pressure {
             if let Some(current_pressure) = self.steam_boiler.get_pressure() {
                 if current_pressure >= max_pressure {
                     // Constant text, for the reason given on the brew boiler's
@@ -1079,7 +1094,11 @@ impl<
 
         // Dry-run protection: disable heating if water level too low
         let steam_boiler_level = self.steam_boiler.get_water_level();
-        if !command::interlocks::is_boiler_level_safe(steam_boiler_level, &self.steam_boiler_config) {
+        let steam_level_safe = match self.configuration.boiler_config(SteamBoiler.as_index()) {
+            Some(cfg) => command::interlocks::is_boiler_level_safe(steam_boiler_level, cfg),
+            None => true,
+        };
+        if !steam_level_safe {
             //log_warn!("Steam boiler heating disabled: water level below minimum safe level");
             steam_demand = 0.0;
         }
@@ -1329,10 +1348,11 @@ impl<
             return;
         }
 
-        // Check tank status before trying to fill
+        // Check tank status before trying to fill. `is_tank_empty` borrows mutably, so it goes
+        // first; the policy flags are read from the live configuration after it.
         let tank_empty = self.is_tank_empty();
-        let prevent_on_empty = self.machine_config.prevent_start_on_empty_tank;
-        let allow_continue = self.machine_config.allow_continue_on_empty_tank;
+        let prevent_on_empty = self.configuration.machine_config().prevent_start_on_empty_tank;
+        let allow_continue = self.configuration.machine_config().allow_continue_on_empty_tank;
         let fill_threshold = self.configuration.persistent.steam_boiler.fill_config
             .as_ref()
             .and_then(|cfg| cfg.fill_threshold);
@@ -2097,7 +2117,10 @@ impl<
     }
 
     fn tank_empty_threshold(&self) -> Option<WaterLevelType> {
-        self.tank_config.empty_threshold
+        // Through the live configuration rather than a copy of it. The copy this used to read
+        // was cloned from `Default` at construction and never refreshed, so an operator's
+        // stored threshold could not reach the guard that compares against it.
+        self.configuration.tank_config(0).and_then(|tank| tank.empty_threshold)
     }
 
     fn curve_start_time_mut(&mut self) -> &mut Option<Instant> {
@@ -2115,7 +2138,7 @@ impl<
     }
 
     fn machine_config(&self) -> &MachineConfiguration {
-        &self.machine_config
+        self.configuration.machine_config()
     }
 
     fn routine_running(&self) -> bool {
@@ -2532,13 +2555,13 @@ impl<
 
     async fn set_prevent_start_on_empty_tank(&mut self, enabled: bool) {
         log_info!("Setting prevent start on empty tank: {}", enabled);
-        self.configuration.persistent.machine.prevent_start_on_empty_tank = enabled;
+        self.configuration.machine_config_mut().prevent_start_on_empty_tank = enabled;
         self.save_persistent_configuration().await;
     }
 
     async fn set_allow_continue_on_empty_tank(&mut self, enabled: bool) {
         log_info!("Setting allow continue on empty tank: {}", enabled);
-        self.configuration.persistent.machine.allow_continue_on_empty_tank = enabled;
+        self.configuration.machine_config_mut().allow_continue_on_empty_tank = enabled;
         self.save_persistent_configuration().await;
     }
 
@@ -2547,15 +2570,20 @@ impl<
         index: variegated_controller_types::TankIndex,
         config: variegated_controller_types::TankConfiguration,
     ) {
-        // One tank on this machine, so any other index is a client describing a machine that does
-        // not exist. Refused rather than written to tank 0, which would silently accept a setting
-        // meant for something else.
-        if index != 0 {
+        // The resolver *is* the index guard: a tank this machine does not have resolves to
+        // nothing, which is the same refusal every other indexed command makes. Writing it to
+        // tank 0 instead would silently accept a setting meant for something else.
+        let Some(slot) = self.configuration.tank_config_mut(index) else {
             command::refuse("SetTankConfiguration", "this machine has one tank");
+            return;
+        };
+        // Unchanged means nothing to save, as `SetGroupBrewActions` does. The store skips an
+        // identical write anyway, but returning here also skips the lock and the log line.
+        if *slot == config {
             return;
         }
         log_info!("Setting tank configuration: {:?}", config);
-        self.configuration.persistent.tank = config;
+        *slot = config;
         self.save_persistent_configuration().await;
     }
 

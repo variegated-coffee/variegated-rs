@@ -63,7 +63,7 @@ use variegated_controller_lib::routine::{SequentialStorageRoutineRepository, Rou
 // own name here to match how `RoutineRepository` is handled directly above.
 use variegated_controller_lib::schedule::{run_schedule, ScheduleStore as ScheduleStoreTrait, SequentialStorageScheduleStore};
 use variegated_controller_lib::settings::SettingsStorage;
-use variegated_controller_types::{BoilerConfiguration, Configuration, DutyCycleType, FlowRateType, InputCommand, InputVolumeType, MachineCommand, MachineConfiguration, MachineDefinition, PressureType, RPMType, Status, StorageCommand, TankConfiguration, TemperatureType, WeightType, BoilerDefinition, GroupDefinition, BoilerType, SensorCapability, ActuatorCapability, ControlModeCapability, PeripheralDefinition, PeripheralType};
+use variegated_controller_types::{Configuration, DutyCycleType, FlowRateType, InputCommand, InputVolumeType, MachineCommand, MachineDefinition, PressureType, RPMType, Status, StorageCommand, TemperatureType, WeightType, BoilerDefinition, GroupDefinition, BoilerType, SensorCapability, ActuatorCapability, ControlModeCapability, PeripheralDefinition, PeripheralType};
 use variegated_controller_types::SingleGroupControllerGroups::SingleGroup;
 #[cfg(feature = "gravity")]
 use variegated_gravity_driver::{Gravity, Channel as GravityChannel};
@@ -1560,9 +1560,6 @@ async fn main_task(spawner: Spawner) -> ! {
         group,
         None, // tank - not used in this example
         settings_storage,
-        MachineConfiguration::default(),  // Machine-wide configuration
-        TankConfiguration::default(),     // Tank configuration
-        BoilerConfiguration::default(),   // Boiler configuration
         routine_repository_ref,
         schedule_store_ref,
         storage_command_channel.sender(),

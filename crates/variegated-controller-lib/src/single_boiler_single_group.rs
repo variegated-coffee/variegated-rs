@@ -15,10 +15,11 @@ use heapless::index_map::FnvIndexMap;
 use movavg::MovAvg;
 use variegated_control_algorithm::pid::{PidCtrl, PidIn, PidOut};
 use variegated_hal::{Boiler, Group, Tank, PeripheralRegistry};
-use variegated_controller_types::{BoilerConfiguration, BoilerControlMode, BoilerControlState, BoilerIndex, BoilerStatus, BrewStatus, CommsStatus, Configuration, DutyCycleType, GroupIndex, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, GroupBrewControlState, PidParameters, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, MachineMode, Output, PumpOutput, SteamWandIndex, ValveOpenType, WaterTapIndex, WaterDispersalPumpStrategy, RoutineIndex, SingleBoilerSingleGroupControllerState, Status, MachineDefinition, TankConfiguration, TankStatus, WaterLevelType, RoutineParameters, OutputVolumeType, StorageCommand};
+use variegated_controller_types::{BoilerControlMode, BoilerControlState, BoilerIndex, BoilerStatus, BrewStatus, CommsStatus, Configuration, DutyCycleType, GroupIndex, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, GroupBrewControlState, PidParameters, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, MachineMode, Output, PumpOutput, SteamWandIndex, ValveOpenType, WaterTapIndex, WaterDispersalPumpStrategy, RoutineIndex, SingleBoilerSingleGroupControllerState, Status, MachineDefinition, TankStatus, WaterLevelType, RoutineParameters, OutputVolumeType, StorageCommand};
 use crate::command;
 use crate::command::pump::{PumpLoopContext, PumpQuantity};
 use crate::command::MachineCommandContext;
+use crate::command::ConfigurationAccess;
 use crate::routine::{RoutineExecutionContext, RoutineRepository};
 use crate::schedule::ScheduleStore;
 use variegated_controller_types::SingleBoilerSingleGroupControllerBoilers::{BrewBoiler, VirtualSteamBoiler};
@@ -97,15 +98,20 @@ pub struct SingleBoilerSingleGroupController<
     /// can take it through one [`crate::command::ConfigurationAccess`] impl, which is what
     /// lets the two machines share those handlers at all.
     configuration: SingleBoilerSingleGroupConfiguration,
-    machine_config: MachineConfiguration,
-    tank_config: TankConfiguration,
+    // No `machine_config`, `tank_config` or `boiler_config` either, and for a sharper version
+    // of `group_config`'s reason below. Those three were not merely unread -- they *were* read,
+    // by the empty-tank guard and the dry-fire check, out of copies the firmware built from
+    // `::default()` and nothing ever refreshed. Both now resolve through
+    // `crate::command::ConfigurationAccess`, which on this machine answers with a constant for
+    // the machine-wide settings and `None` for the tank and the boiler, because it stores
+    // neither.
+    //
     // No `group_config`. It was accepted as a constructor argument, stored, and never read:
     // the group configuration this controller publishes is built from
     // `config.persistent.pid_parameters` and `config.ephemeral` further down. So the
     // argument was ignored, and the field was a copy of something that never applied. The
     // parameter is gone too -- the Silvia firmware passed `GroupConfiguration::default()`,
     // so nothing observable changes.
-    boiler_config: BoilerConfiguration,
     routine_repository: &'static Mutex<StorageM, RoutineRepoT>,
     /// Where this machine's schedules live.
     ///
@@ -268,9 +274,6 @@ impl<
         group: Group<'a, M, N_WATCH>,
         tank: Option<Tank<'a, M, N_WATCH>>,
         settings_store: SettingsStoreT,
-        machine_config: MachineConfiguration,
-        tank_config: TankConfiguration,
-        boiler_config: BoilerConfiguration,
         routine_repository: &'static Mutex<StorageM, RoutineRepoT>,
         schedule_store: &'static Mutex<StorageM, ScheduleStoreT>,
         storage_command_sender: Sender<'a, ChannelM, StorageCommand, 4>,
@@ -337,9 +340,6 @@ impl<
             last_brew_target: None,
             configuration_store: settings_store,
             configuration: SingleBoilerSingleGroupConfiguration::default(),
-            machine_config,
-            tank_config,
-            boiler_config,
             routine_repository,
             schedule_store,
             storage_command_sender,
@@ -983,6 +983,14 @@ impl<
 
                 // Dry-run protection: disable heating if water level too low
                 let boiler_level = self.boiler.get_water_level();
+                // Resolved from the live configuration. This machine stores no
+                // `BoilerConfiguration`, so the resolver answers `None` and there is no minimum
+                // to enforce -- which is exactly what the `Default` copy this used to read
+                // silently meant, only now it says so.
+                let level_safe = match self.configuration.boiler_config(BrewBoiler.as_index()) {
+                    Some(cfg) => command::interlocks::is_boiler_level_safe(boiler_level, cfg),
+                    None => true,
+                };
                 let duty_cycle = if too_hot {
                     // Constant text, for the reason the dual-boiler gives at the same spot:
                     // an interpolated reading would change with ADC noise on every iteration
@@ -991,7 +999,7 @@ impl<
                     // `Configuration` already.
                     log_warn!("Boiler heating disabled: temperature at or above configured maximum");
                     DutyCycleType::OFF
-                } else if !command::interlocks::is_boiler_level_safe(boiler_level, &self.boiler_config) {
+                } else if !level_safe {
                     log_warn!("Boiler heating disabled: water level below minimum safe level");
                     DutyCycleType::OFF
                 } else {
@@ -1711,7 +1719,9 @@ impl<
     }
 
     fn tank_empty_threshold(&self) -> Option<WaterLevelType> {
-        self.tank_config.empty_threshold
+        // Always `None` here: this machine has no tank, so the resolver answers with nothing
+        // rather than with a threshold nothing could measure against.
+        self.configuration.tank_config(0).and_then(|tank| tank.empty_threshold)
     }
 
     fn curve_start_time_mut(&mut self) -> &mut Option<Instant> {
@@ -1729,7 +1739,7 @@ impl<
     }
 
     fn machine_config(&self) -> &MachineConfiguration {
-        &self.machine_config
+        self.configuration.machine_config()
     }
 
     fn routine_running(&self) -> bool {

@@ -11,8 +11,8 @@
 //! `await` -- see [`super::targets`].
 
 use variegated_controller_types::{
-    BoilerControlState, BoilerIndex, GroupBrewControlState, GroupIndex, PidParameterTarget,
-    PidParameters,
+    BoilerConfiguration, BoilerControlState, BoilerIndex, GroupBrewControlState, GroupIndex,
+    MachineConfiguration, PidParameterTarget, PidParameters, TankConfiguration, TankIndex,
 };
 
 /// Resolving a command's index to the piece of configuration it edits.
@@ -51,6 +51,36 @@ pub trait ConfigurationAccess {
         &mut self,
         index: GroupIndex,
     ) -> Option<&mut variegated_controller_types::BrewActions>;
+
+    /// The machine-wide settings: the heating-element interlock and the empty-tank policy.
+    ///
+    /// **Not an `Option`, unlike its indexed neighbours.** Every machine has machine-wide
+    /// settings even when it has nothing to apply them to -- the single-boiler machine has no
+    /// tank, and its answer is a constant saying the guard is off, not an absence.
+    ///
+    /// # Why the controllers ask through here rather than keeping a copy
+    ///
+    /// Both controllers used to clone this out of a `Default` at construction and never refresh
+    /// it, so an operator's stored setting could not reach the guard that reads it. Routing
+    /// every read through the live configuration makes that class of bug unrepresentable rather
+    /// than merely fixed: there is no copy left to forget.
+    fn machine_config(&self) -> &MachineConfiguration;
+
+    /// The machine-wide settings, for a command that edits one.
+    fn machine_config_mut(&mut self) -> &mut MachineConfiguration;
+
+    /// A supply tank's thresholds, or `None` on a machine without that tank.
+    fn tank_config(&self, index: TankIndex) -> Option<&TankConfiguration>;
+
+    /// A supply tank's thresholds, for a command that edits them.
+    fn tank_config_mut(&mut self, index: TankIndex) -> Option<&mut TankConfiguration>;
+
+    /// A boiler's limits: its temperature and pressure ceilings and its dry-fire minimum.
+    ///
+    /// Read-only. Nothing edits these from a command today -- they are commissioning values --
+    /// but three interlocks read them every control pass, and those reads are exactly what was
+    /// going through a stale copy.
+    fn boiler_config(&self, index: BoilerIndex) -> Option<&BoilerConfiguration>;
 }
 
 /// What a target command wants done with the curve clock.

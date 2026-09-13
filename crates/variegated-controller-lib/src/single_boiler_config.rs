@@ -312,6 +312,63 @@ impl crate::command::ConfigurationAccess for SingleBoilerSingleGroupConfiguratio
             PidParameterTarget::GroupOutputFlowRate(_) => &mut params.pump_output_flow_rate_params,
         })
     }
+
+    /// **A constant, because this machine stores no machine-wide configuration.**
+    ///
+    /// The persistent blob here is flat and has never carried a `MachineConfiguration`; the
+    /// published one is synthesized in the `From` impl below. Answering with a constant rather
+    /// than a field is what keeps this honest: there is nothing to go stale, and the empty-tank
+    /// guard reads `false` because a machine with no tank has nothing to guard.
+    ///
+    /// Spelled out rather than `MachineConfiguration::default()` because `Default` is not `const`
+    /// and this needs to be a `static` to hand out a reference. It mirrors that default
+    /// deliberately -- if the default changes and this does not, the two have parted company.
+    fn machine_config(&self) -> &variegated_controller_types::MachineConfiguration {
+        static SINGLE_BOILER_MACHINE_CONFIG: variegated_controller_types::MachineConfiguration =
+            variegated_controller_types::MachineConfiguration {
+                heating_element_interlock: false,
+                max_shot_logs: 10,
+                log_sample_decimation: 1,
+                prevent_start_on_empty_tank: false,
+                allow_continue_on_empty_tank: true,
+            };
+        &SINGLE_BOILER_MACHINE_CONFIG
+    }
+
+    /// Refused by being unreachable: every machine-wide setter on this controller already calls
+    /// `command::refuse`, so nothing asks for this. Returning a leaked constant would be worse
+    /// than useless -- a write that reports success and changes nothing.
+    fn machine_config_mut(&mut self) -> &mut variegated_controller_types::MachineConfiguration {
+        unreachable!(
+            "this machine stores no machine-wide configuration; its setters refuse instead"
+        )
+    }
+
+    /// No tank on this machine, at any index.
+    fn tank_config(
+        &self,
+        _index: variegated_controller_types::TankIndex,
+    ) -> Option<&variegated_controller_types::TankConfiguration> {
+        None
+    }
+
+    fn tank_config_mut(
+        &mut self,
+        _index: variegated_controller_types::TankIndex,
+    ) -> Option<&mut variegated_controller_types::TankConfiguration> {
+        None
+    }
+
+    /// No stored `BoilerConfiguration` either -- the limits this machine enforces are the
+    /// constants in `single_boiler_state`, and the published configuration is built from them in
+    /// the `From` impl below. `None` says that plainly rather than inventing a struct whose
+    /// `minimum_safe_level` a caller might act on.
+    fn boiler_config(
+        &self,
+        _index: BoilerIndex,
+    ) -> Option<&variegated_controller_types::BoilerConfiguration> {
+        None
+    }
 }
 
 impl From<SingleBoilerSingleGroupConfiguration> for Configuration {
