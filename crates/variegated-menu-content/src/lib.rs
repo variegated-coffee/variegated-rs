@@ -26,10 +26,11 @@
 //! configuration and would not see it; only a plain `cargo build` would produce the broken
 //! artifact, and it would produce it silently.
 //!
-//! So the machine is a [`profile::Machine`] value the firmware passes in, and
-//! [`profile::visible_on`] is a `const fn` of it with no `cfg!` anywhere -- a property the
-//! tests pin, because it is the kind of thing that gets "optimised" back into a `#[cfg]`
-//! by someone who has not read this paragraph.
+//! So the machine is a [`profile::Machine`] value the firmware passes in, with no `cfg!`
+//! anywhere -- because that is the kind of thing that gets "optimised" back into a `#[cfg]` by
+//! someone who has not read this paragraph. Rows that exist on one machine and not the other are
+//! gated on what the machine has fitted, supplied through [`tree::MenuData`]: see
+//! [`water::tank_present`] and [`service::service_capabilities`].
 
 #![no_std]
 #![warn(missing_docs)]
@@ -49,6 +50,7 @@ pub mod machine;
 pub mod profile;
 pub mod rows;
 pub mod scale_calibration;
+pub mod service;
 pub mod tree;
 pub mod view;
 pub mod water;
@@ -59,6 +61,10 @@ pub use machine::{
 pub use profile::{EditorAction, Machine, MenuProfile};
 pub use rows::{geometry_for, resolve, RowRef, RowSet, MAX_MENU_ROWS};
 pub use scale_calibration::ScaleCalibration;
+pub use service::{
+    lcd_readout_row, service_capabilities, service_readouts, LevelState, ReadoutSubject,
+    ServiceCapabilities, ServiceReadout,
+};
 pub use water::tank_present;
 pub use view::{
     EditorView, MenuRowView, MenuScreen, OwnedMenuRowView, OwnedMenuScreen, MAX_VISIBLE_ROWS,

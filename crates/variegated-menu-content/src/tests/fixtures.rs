@@ -19,10 +19,12 @@ use variegated_controller_types::routines::parameters::{
 use variegated_controller_types::schedule::{ScheduleItem, ScheduleTrigger};
 use variegated_controller_types::{
     BrewActions, GroupBrewControlMode, GroupBrewControlState, ImprovState, MachineMode,
+    ServiceAction,
 };
 use variegated_machine_menu::{routine_rows, schedule_rows, RoutineRows, ScheduleRows};
 
 use crate::scale_calibration::ScaleCalibration;
+use crate::service::ServiceCapabilities;
 use crate::tree::{MenuConfig, MenuContext, MenuData, WifiInfo, LIST_FUNCTION_ROUTINES};
 
 /// A routine with `count` parameters, cycling through the units that have different bounds.
@@ -130,6 +132,9 @@ pub fn full_context() -> MenuContext {
         panel_origin: Default::default(),
         panel_origin_max: variegated_controller_types::panel::PanelOrigin { x: 38, y: 53 },
         data_points: Default::default(),
+        service_action: None,
+        tank_level: Some(100),
+        service_boiler_level: Some(100),
     }
 }
 
@@ -159,6 +164,7 @@ pub struct Shape {
     scale_present: bool,
     routine_runnable: bool,
     tank_present: bool,
+    service: ServiceCapabilities,
 }
 
 impl Shape {
@@ -176,7 +182,13 @@ impl Shape {
             schedules: self.schedules.as_ref(),
             brew_target_unit: crate::tree::brew_target_unit(&self.ctx.config),
             tank_present: self.tank_present,
+            service: self.service,
         }
+    }
+
+    /// Change which service operations this machine has fitted, holding everything else still.
+    pub fn set_service(&mut self, service: ServiceCapabilities) {
+        self.service = service;
     }
 
     /// Change whether this machine is fed from a tank, holding everything else still.
@@ -218,6 +230,7 @@ pub fn shapes() -> AllocVec<Shape> {
     out.push(Shape {
         name: "populated",
         tank_present: true,
+        service: GS3_SERVICE,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("open", 3)),
@@ -235,6 +248,7 @@ pub fn shapes() -> AllocVec<Shape> {
     out.push(Shape {
         name: "nothing fetched",
         tank_present: true,
+        service: GS3_SERVICE,
         routines_defs: AllocVec::new(),
         routine_rows: None,
         routine: None,
@@ -253,6 +267,7 @@ pub fn shapes() -> AllocVec<Shape> {
     out.push(Shape {
         name: "fetched but empty",
         tank_present: true,
+        service: GS3_SERVICE,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("no params", 0)),
@@ -271,6 +286,7 @@ pub fn shapes() -> AllocVec<Shape> {
     out.push(Shape {
         name: "full lists",
         tank_present: true,
+        service: GS3_SERVICE,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("max params", variegated_machine_menu::MAX_ROUTINE_PARAMETERS)),
@@ -290,6 +306,7 @@ pub fn shapes() -> AllocVec<Shape> {
     out.push(Shape {
         name: "scale cannot calibrate",
         tank_present: true,
+        service: GS3_SERVICE,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("unrunnable", 2)),
@@ -308,6 +325,7 @@ pub fn shapes() -> AllocVec<Shape> {
     out.push(Shape {
         name: "machine off",
         tank_present: true,
+        service: GS3_SERVICE,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("open", 2)),
@@ -326,6 +344,7 @@ pub fn shapes() -> AllocVec<Shape> {
     out.push(Shape {
         name: "brew mode off",
         tank_present: true,
+        service: GS3_SERVICE,
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("open", 1)),
@@ -359,6 +378,8 @@ pub fn shapes() -> AllocVec<Shape> {
     out.push(Shape {
         name: "no tank",
         tank_present: false,
+        // The single-boiler machine has neither a fill solenoid nor a tea solenoid either.
+        service: ServiceCapabilities { service_boiler_fill: false, tea_valve: false },
         routines_defs: defs,
         routine_rows: Some(rows),
         routine: Some(routine("open", 1)),
@@ -371,8 +392,37 @@ pub fn shapes() -> AllocVec<Shape> {
         routine_runnable: true,
     });
 
+    // The machine off with a service boiler fill running from an empty tank into a full boiler:
+    // the one state in which the service toggles are live and one of them reads `ON`.
+    let (defs, rows) = routines(2, true);
+    out.push(Shape {
+        name: "service running",
+        tank_present: true,
+        service: GS3_SERVICE,
+        routines_defs: defs,
+        routine_rows: Some(rows),
+        routine: Some(routine("open", 1)),
+        schedules: Some(schedules(1)),
+        bluetooth: Some(bluetooth(1)),
+        ctx: MenuContext {
+            mode: MachineMode::Off,
+            service_action: Some(ServiceAction::ServiceBoilerFill),
+            tank_level: Some(0),
+            service_boiler_level: Some(100),
+            ..full_context()
+        },
+        scale_calibration: ScaleCalibration::Available,
+        scale_timer: true,
+        scale_present: true,
+        routine_runnable: true,
+    });
+
     out
 }
+
+/// What the dual-boiler machine has fitted: every service operation.
+pub const GS3_SERVICE: ServiceCapabilities =
+    ServiceCapabilities { service_boiler_fill: true, tea_valve: true };
 
 /// `routines_defs` exists to own what `routine_rows` borrowed names from; nothing reads it
 /// back. Named rather than `_`-prefixed so the fixture stays readable, and touched here so

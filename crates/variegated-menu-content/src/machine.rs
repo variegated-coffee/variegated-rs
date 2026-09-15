@@ -181,7 +181,18 @@ impl MenuOutcome {
     }
 
     fn sending(mut self, command: MachineCommand) -> Self {
+        // One command per outcome. Leaving a service screen already carries the stop, so a path
+        // that closed from one *and* sent something would drop it silently.
+        debug_assert!(self.command.is_none(), "an outcome carries at most one command");
         self.command = Some(command);
+        self
+    }
+
+    /// The stop a service screen sends when it is left, if `left` is one.
+    fn leaving(mut self, left: Option<MenuId>) -> Self {
+        if let Some(MenuId::ServiceScreen(_)) = left {
+            self.command = Some(MachineCommand::SetServiceAction(None));
+        }
         self
     }
 }
@@ -571,13 +582,18 @@ impl MenuMachine {
     /// it*, so re-entering starts from the routine's own defaults. Keeping them would mean a
     /// screen that looks identical on two visits and runs different numbers, with nothing on
     /// it saying which visit you are on.
+    ///
+    /// Leaving a service screen stops its operation, so nothing keeps pumping once you are back
+    /// in the menu. Here and in [`Self::close`] rather than at the call sites, because Back, a
+    /// `<-` row and a busy guard closing the menu all arrive through one of the two.
     fn pop(&mut self) -> MenuOutcome {
+        let left = self.top();
         self.stack.pop();
         self.editor = None;
 
         if !self.stack.is_open() {
             self.values = ParameterValues::default();
-            return MenuOutcome::nothing().with(MenuEffect::Closed);
+            return MenuOutcome::nothing().with(MenuEffect::Closed).leaving(left);
         }
 
         if !matches!(
@@ -585,18 +601,19 @@ impl MenuMachine {
             Some(MenuId::RoutineParameters(_)) | Some(MenuId::EditParameter { .. })
         ) {
             self.values = ParameterValues::default();
-            return MenuOutcome::nothing().with(MenuEffect::DroppedRoutine);
+            return MenuOutcome::nothing().with(MenuEffect::DroppedRoutine).leaving(left);
         }
 
-        MenuOutcome::nothing()
+        MenuOutcome::nothing().leaving(left)
     }
 
-    /// Close every level.
+    /// Close every level. Stops a service operation if its screen was showing; see [`Self::pop`].
     fn close(&mut self) -> MenuOutcome {
+        let left = self.top();
         self.stack.close();
         self.editor = None;
         self.values = ParameterValues::default();
-        MenuOutcome::nothing().with(MenuEffect::Closed)
+        MenuOutcome::nothing().with(MenuEffect::Closed).leaving(left)
     }
 }
 

@@ -9,6 +9,8 @@
 //! and to all six build configurations. Narrowing what a renderer decides for itself is the
 //! only lever there is.
 
+use variegated_controller_types::ServiceAction;
+
 use crate::machine::{MenuIntent, MenuMachine};
 use crate::profile::{Machine, MenuProfile};
 use crate::rows::rows;
@@ -17,7 +19,7 @@ use crate::tree::MenuId;
 use super::fixtures::shapes;
 
 /// Every menu the fixtures can address, as a list screen.
-fn list_menus() -> [MenuId; 8] {
+fn list_menus() -> [MenuId; 11] {
     [
         MenuId::Root,
         MenuId::Settings,
@@ -27,6 +29,9 @@ fn list_menus() -> [MenuId; 8] {
         MenuId::Schedules,
         MenuId::WifiInfo,
         MenuId::Display,
+        MenuId::Service,
+        MenuId::ServiceScreen(ServiceAction::BrewBoilerFill),
+        MenuId::ServiceScreen(ServiceAction::ServiceBoilerFill),
     ]
 }
 

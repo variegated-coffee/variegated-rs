@@ -94,6 +94,8 @@ pub enum RowRef {
     Schedule(u8),
     /// Position in `SCHEDULE_ITEM_ITEMS`.
     ScheduleField(u8),
+    /// The toggle on a service screen. Its operation is the frame's.
+    Service,
 }
 
 /// Every row a menu has, in order, given this data and this panel.
@@ -130,7 +132,8 @@ pub fn rows(menu: MenuId, data: &MenuData, profile: &MenuProfile) -> RowSet {
         | MenuId::WifiInfo
         | MenuId::Display
         | MenuId::Scale
-        | MenuId::Water => {
+        | MenuId::Water
+        | MenuId::Service => {
             for (position, item) in fixed_items(menu).iter().enumerate() {
                 if !offered(item.kind, data) {
                     continue;
@@ -166,6 +169,12 @@ pub fn rows(menu: MenuId, data: &MenuData, profile: &MenuProfile) -> RowSet {
             }
             let _ = out.push(RowRef::Run);
         }
+        // Hidden on a machine without the actuator, like the row that opens it.
+        MenuId::ServiceScreen(action) => {
+            if data.service.offers(action) {
+                let _ = out.push(RowRef::Service);
+            }
+        }
         MenuId::EditParameter { .. }
         | MenuId::EditBrewTemperature
         | MenuId::EditSteamTemperature
@@ -196,6 +205,10 @@ fn offered(kind: MenuItemKind, data: &MenuData) -> bool {
     // swapped for one that can, but a machine does not grow a tank.
     if kind.needs_tank() {
         return data.tank_present;
+    }
+    // A machine does not grow a fill solenoid either.
+    if let MenuItemKind::OpenServiceScreen(action) = kind {
+        return data.service.offers(action);
     }
     true
 }
@@ -275,6 +288,10 @@ pub fn resolve<'a>(reference: RowRef, menu: MenuId, data: &MenuData<'a>) -> Opti
         RowRef::Run => {
             let MenuId::RoutineParameters(index) = menu else { return None };
             Some(MenuRow::Run { index, runnable: data.routine_runnable })
+        }
+        RowRef::Service => {
+            let MenuId::ServiceScreen(action) = menu else { return None };
+            Some(MenuRow::ServiceToggle { action })
         }
     }
 }

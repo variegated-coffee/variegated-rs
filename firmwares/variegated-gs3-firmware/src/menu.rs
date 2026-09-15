@@ -36,6 +36,9 @@ pub use variegated_menu_content::scale_calibration::ScaleCalibration;
 // a `MachineDefinition`, which is a `variegated-controller-types` value the menu crate already
 // takes. So there is nothing to wrap -- only a name to keep saying `crate::menu::`.
 pub use variegated_menu_content::water::tank_present;
+pub use variegated_menu_content::service::{service_capabilities, service_readouts, LevelState};
+#[cfg(feature = "character-display")]
+pub use variegated_menu_content::service::lcd_readout_row;
 pub use variegated_menu_content::tree::{
     brew_target_unit, pending_fetch, EditorState, MenuConfig, MenuContext, MenuData, MenuFetch,
     MenuId, MenuKind, MenuValue, LIST_FUNCTION_ROUTINES, MENU_VISIBLE_ROWS,
@@ -214,6 +217,12 @@ pub struct MenuSnapshot {
     /// itself, exactly as `DisplayState::dose_popup_active` already does, so taking it down
     /// costs no second publish.
     pub notice: Option<Notice>,
+    /// The service operation the controller is running, as it last published.
+    ///
+    /// Here for [`Self::notice`]'s reason: this is the one thing the button task publishes to
+    /// both displays, and the service screen's toggle has to read the same answer on all three
+    /// sides. The button task holds the controller's watch receiver; the displays do not.
+    pub service_action: Option<variegated_controller_types::ServiceAction>,
 }
 
 /// Something the machine refused to do, for the panel to say so.
@@ -274,6 +283,7 @@ impl MenuSnapshot {
             state: variegated_menu_content::MenuMachine::closed(),
             wifi_pending: false,
             notice: None,
+            service_action: None,
         }
     }
 }

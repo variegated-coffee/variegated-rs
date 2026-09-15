@@ -10,12 +10,12 @@
 
 use alloc::vec::Vec as AllocVec;
 
-use variegated_controller_types::MachineCommand;
+use variegated_controller_types::{MachineCommand, ServiceAction};
 use variegated_machine_menu::ScheduleChange;
 
 use crate::machine::{MenuEffect, MenuIntent, MenuMachine, PanelSetting, Refusal, MAX_EFFECTS};
 use crate::profile::{Machine, MenuProfile};
-use crate::rows::{resolve, rows};
+use crate::rows::{resolve, rows, RowRef};
 use crate::tree::{MenuId, MenuItemKind, MenuRow, MENU_MAX_DEPTH};
 
 use super::fixtures::{shapes, Shape};
@@ -583,5 +583,139 @@ fn the_time_editor_has_no_cancel() {
                 profile.machine
             );
         }
+    }
+}
+
+/// Stand on a service screen's toggle and press it.
+fn press_service_toggle(
+    machine: &mut MenuMachine,
+    shape: &Shape,
+    profile: &MenuProfile,
+) -> (AllocVec<MenuEffect>, AllocVec<MachineCommand>) {
+    let menu = machine.top().expect("a service screen is open");
+    let target = rows(menu, &shape.data(), profile)
+        .iter()
+        .position(|reference| *reference == RowRef::Service)
+        .expect("the service screen offers its toggle");
+    let mut intents: AllocVec<MenuIntent> = (0..target).map(|_| MenuIntent::Next).collect();
+    intents.push(MenuIntent::Activate);
+    drive(machine, shape, profile, &intents)
+}
+
+/// A service toggle asks for the opposite of what it shows -- including when a *different*
+/// operation is running, which reads `OFF` here and so starts this one.
+#[test]
+fn the_service_toggle_sends_the_opposite_of_what_it_shows() {
+    for profile in profiles() {
+        // "service running" has the service boiler fill running with the machine off.
+        let shape = shape_named("service running");
+
+        let mut machine = MenuMachine::closed();
+        machine.handle_open(MenuId::Service);
+        let _ = activate_row(
+            &mut machine,
+            &shape,
+            &profile,
+            MenuItemKind::OpenServiceScreen(ServiceAction::ServiceBoilerFill),
+        )
+        .expect("steam fill is offered on this machine");
+        assert_eq!(machine.top(), Some(MenuId::ServiceScreen(ServiceAction::ServiceBoilerFill)));
+
+        let (_, commands) = press_service_toggle(&mut machine, &shape, &profile);
+        assert_eq!(commands.len(), 1);
+        assert!(
+            matches!(commands[0], MachineCommand::SetServiceAction(None)),
+            "{:?}: the running fill reads ON, so pressing it must stop it",
+            profile.machine
+        );
+
+        let mut machine = MenuMachine::closed();
+        machine.handle_open(MenuId::ServiceScreen(ServiceAction::BrewBoilerFill));
+        let (_, commands) = press_service_toggle(&mut machine, &shape, &profile);
+        assert_eq!(commands.len(), 1);
+        assert!(
+            matches!(
+                commands[0],
+                MachineCommand::SetServiceAction(Some(ServiceAction::BrewBoilerFill))
+            ),
+            "{:?}: brew fill reads OFF while another operation runs, so pressing it starts it",
+            profile.machine
+        );
+    }
+}
+
+/// Nothing on the Service menu does anything unless the machine is Off.
+#[test]
+fn service_rows_refuse_unless_the_machine_is_off() {
+    for profile in profiles() {
+        // "populated" is a machine that is on.
+        let shape = shape_named("populated");
+
+        let mut machine = MenuMachine::closed();
+        machine.handle_open(MenuId::Service);
+        let (effects, commands) = activate_row(
+            &mut machine,
+            &shape,
+            &profile,
+            MenuItemKind::OpenServiceScreen(ServiceAction::BrewBoilerFill),
+        )
+        .expect("brew fill is offered everywhere");
+        assert!(commands.is_empty());
+        assert!(effects.iter().any(|e| matches!(e, MenuEffect::Refused(Refusal::RowUnavailable))));
+        assert_eq!(machine.top(), Some(MenuId::Service), "a refused row must not open the screen");
+
+        // Switched on while the screen was already open.
+        let mut machine = MenuMachine::closed();
+        machine.handle_open(MenuId::ServiceScreen(ServiceAction::BrewBoilerFill));
+        let (effects, commands) = press_service_toggle(&mut machine, &shape, &profile);
+        assert!(commands.is_empty());
+        assert!(effects.iter().any(|e| matches!(e, MenuEffect::Refused(Refusal::RowUnavailable))));
+    }
+}
+
+/// Leaving a service screen stops the operation, however it is left: Back on the GS3, the `<-`
+/// row on the Silvia, or the menu being closed from under it. Leaving the Service *list* sends
+/// nothing, because nothing there runs.
+#[test]
+fn leaving_a_service_screen_stops_the_operation() {
+    let shape = shape_named("service running");
+    for profile in profiles() {
+        let mut machine = MenuMachine::closed();
+        machine.handle_open(MenuId::Service);
+        let _ = activate_row(
+            &mut machine,
+            &shape,
+            &profile,
+            MenuItemKind::OpenServiceScreen(ServiceAction::ServiceBoilerFill),
+        );
+
+        let leave = if profile.back_control {
+            AllocVec::from([MenuIntent::Back])
+        } else {
+            // The `<-` row is first, and the selection starts on it.
+            AllocVec::from([MenuIntent::Activate])
+        };
+        let (_, commands) = drive(&mut machine, &shape, &profile, &leave);
+        assert_eq!(commands.len(), 1, "{:?}: leaving sends exactly the stop", profile.machine);
+        assert!(matches!(commands[0], MachineCommand::SetServiceAction(None)));
+        assert_eq!(machine.top(), Some(MenuId::Service));
+
+        let (_, commands) = drive(&mut machine, &shape, &profile, &leave);
+        assert!(commands.is_empty(), "{:?}: leaving the list is not a stop", profile.machine);
+
+        let mut machine = MenuMachine::closed();
+        machine.handle_open(MenuId::Service);
+        let _ = activate_row(
+            &mut machine,
+            &shape,
+            &profile,
+            MenuItemKind::OpenServiceScreen(ServiceAction::OpenBrewSolenoid),
+        );
+        let outcome = machine.handle_close();
+        assert!(
+            matches!(outcome.command, Some(MachineCommand::SetServiceAction(None))),
+            "{:?}: closing the menu over a service screen must stop the operation",
+            profile.machine
+        );
     }
 }

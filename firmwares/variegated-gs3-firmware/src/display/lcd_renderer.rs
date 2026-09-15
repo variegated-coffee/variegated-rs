@@ -453,6 +453,7 @@ impl LcdDisplayState {
             // the switches are still the machine's, and this is where some owners will set
             // them.
             self.shared_state.panel_data_points(),
+            self.shared_state.menu.service_action,
         );
 
         let Some(screen) = self.shared_state.menu.state.screen(&data, &crate::buttons::PANEL)
@@ -513,7 +514,7 @@ impl LcdDisplayState {
             row.value(&ctx).map(|value| value.text(UnitStyle::Compact)).unwrap_or_default();
         let (position, total) = screen.position.unwrap_or((1, 0));
 
-        variegated_machine_menu::list_rows(
+        let mut frame: LcdFrame = variegated_machine_menu::list_rows(
             screen.title,
             // `list_rows` takes a zero-based selection and prints it one-based; `position`
             // is already one-based, for the panels that draw it directly.
@@ -522,7 +523,16 @@ impl LcdDisplayState {
             row.label(&ctx),
             &value,
         )
-        .into()
+        .into();
+
+        // A service screen spends its top row on the levels rather than on its title. The
+        // toggle's own label below already names the operation, and a position counter over a
+        // one-row list says nothing.
+        let readouts = menu::service_readouts(screen.id, &data, &ctx);
+        if !readouts.is_empty() {
+            frame.row1 = format!("{:<16}", menu::lcd_readout_row(&readouts));
+        }
+        frame
     }
 
     /// Format power save standby mode row 1: "Standby" centered

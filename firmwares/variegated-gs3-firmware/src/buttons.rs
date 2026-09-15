@@ -504,6 +504,12 @@ pub struct ButtonEventHandler {
     group_weight: Option<variegated_controller_types::WeightType>,
     /// A refusal waiting to be published to the displays. See [`crate::menu::Notice`].
     notice: Option<crate::menu::Notice>,
+    /// The service operation the controller last published as running.
+    service_action: Option<variegated_controller_types::ServiceAction>,
+    /// A command produced where no caller is waiting to send it: the stop a service screen
+    /// sends when the busy guard in [`Self::update_status`] closes the menu over it. The task
+    /// loop sends it.
+    pending_command: Option<MachineCommand>,
     /// The Bluetooth associations, for the Bluetooth submenu's rows.
     ///
     /// Kept beside the projection rather than in it because it is a list of rows rather than
@@ -568,6 +574,8 @@ impl ButtonEventHandler {
             panel_data_points_dirty: false,
             group_weight: None,
             notice: None,
+            service_action: None,
+            pending_command: None,
             bluetooth: None,
             button_3_hold_start: None,
             button_5_hold_start: None,
@@ -831,6 +839,7 @@ impl ButtonEventHandler {
             self.panel_origin,
             crate::menu::PANEL_ORIGIN_MAX,
             self.panel_data_points,
+            self.service_action,
         )
         .improv;
         if let Some(request) = self.wifi_request {
@@ -845,6 +854,7 @@ impl ButtonEventHandler {
             self.panel_origin,
             crate::menu::PANEL_ORIGIN_MAX,
             self.panel_data_points,
+            self.service_action,
         );
 
         // The menu is a full-screen takeover, and the machine can become busy underneath it --
@@ -862,9 +872,27 @@ impl ButtonEventHandler {
 
     /// Close the menu and drop everything that was fetched for it.
     fn close_menu(&mut self) {
-        for effect in self.menu.handle_close().effects.iter() {
+        let outcome = self.menu.handle_close();
+        for effect in outcome.effects.iter() {
             self.apply_effect(*effect);
         }
+        if outcome.command.is_some() {
+            self.pending_command = outcome.command;
+        }
+    }
+
+    /// The command [`Self::close_menu`] left for the task loop to send, if any.
+    pub fn take_pending_command(&mut self) -> Option<MachineCommand> {
+        self.pending_command.take()
+    }
+
+    /// Record the service operation the controller published.
+    ///
+    /// Into the menu context as well as the field, so the toggle reads the new state on this
+    /// iteration rather than on the next `Status`.
+    pub fn set_service_action(&mut self, action: Option<variegated_controller_types::ServiceAction>) {
+        self.service_action = action;
+        self.menu_context.service_action = action;
     }
 
     /// Brewing, dispensing or running a routine. Not a mode check: the menu is reachable while
@@ -933,6 +961,7 @@ impl ButtonEventHandler {
             state: self.menu,
             wifi_pending: self.wifi_request.is_some(),
             notice: self.notice,
+            service_action: self.service_action,
         }
     }
 
@@ -1202,6 +1231,11 @@ impl ButtonEventHandler {
                 brew_target_unit: crate::menu::brew_target_unit(&self.menu_config),
                 // Not live, like `scale_timer`: a machine does not grow a tank while it runs.
                 tank_present: self.machine_definition.is_some_and(crate::menu::tank_present),
+                // Not live either, for the same reason.
+                service: self
+                    .machine_definition
+                    .map(crate::menu::service_capabilities)
+                    .unwrap_or_default(),
             };
             menu.handle(intent, &data, &self.menu_context, &PANEL)
         };
@@ -1512,6 +1546,9 @@ pub async fn button_controller_task(
 ) {
     let mut recognizer = ButtonEventRecognizer::new();
     let mut handler = ButtonEventHandler::new();
+    let mut service_action_receiver = crate::SERVICE_ACTION_WATCH
+        .receiver()
+        .expect("the service action watch has a receiver slot for the button task");
 
     defmt::info!("Button controller task started");
 
@@ -1584,6 +1621,17 @@ pub async fn button_controller_task(
         if let Some(new_status) = status_receiver.try_next_message_pure() {
             // Can close the menu, if the machine became busy underneath it.
             handler.update_status(&new_status);
+        }
+        if let Some(command) = handler.take_pending_command() {
+            if command_sender.try_send(command).is_err() {
+                defmt::warn!("Failed to send menu close command - channel full");
+            }
+        }
+
+        // The running service operation, for the service screen's toggle. After the menu
+        // snapshot above, so a change is published this iteration.
+        if let Some(action) = service_action_receiver.try_changed() {
+            handler.set_service_action(action);
         }
 
         // What the Settings rows read: both boiler ceilings, the group's brew mode and its

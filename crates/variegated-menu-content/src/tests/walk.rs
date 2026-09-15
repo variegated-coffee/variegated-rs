@@ -11,6 +11,7 @@
 
 use alloc::vec::Vec as AllocVec;
 use variegated_controller_types::routines::parameters::RoutineIndex;
+use variegated_controller_types::ServiceAction;
 use variegated_menu::{ListNav, MenuStack};
 
 use super::fixtures::{shapes, Shape};
@@ -39,7 +40,12 @@ fn menus(shape: &Shape) -> AllocVec<MenuId> {
         MenuId::EditBrewTarget,
         MenuId::EditPanelOriginX,
         MenuId::EditPanelOriginY,
+        MenuId::Water,
+        MenuId::Service,
     ]);
+    for action in ServiceAction::ALL {
+        out.push(MenuId::ServiceScreen(action));
+    }
 
     if let Some(index) = shape.a_routine_index() {
         out.push(MenuId::RoutineParameters(index));

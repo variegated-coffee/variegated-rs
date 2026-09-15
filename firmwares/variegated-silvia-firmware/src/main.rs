@@ -1681,6 +1681,9 @@ async fn main_task(spawner: Spawner) -> ! {
         configuration_channel.subscriber().unwrap(),
         input_command_channel.receiver(),
         schedule_store_ref,
+        service_action_watch
+            .receiver()
+            .expect("the service action watch has a receiver slot for the rotary task"),
     );
 
     info!("Creating display task");

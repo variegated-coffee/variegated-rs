@@ -5,9 +5,12 @@
 //! and they hold against the one. What they do not say is *why* the change was worth making,
 //! so the two things it actually enables are asserted here.
 
+use variegated_controller_types::ServiceAction;
+
 use crate::profile::{Machine, MenuProfile};
 use crate::rows::{rows, RowRef};
 use crate::scale_calibration::ScaleCalibration;
+use crate::service::ServiceCapabilities;
 use crate::tree::{MenuId, MenuItemKind, SCALE_ITEMS};
 
 use super::fixtures::shapes;
@@ -248,6 +251,39 @@ fn a_full_list_survives_its_chrome() {
                     profile.machine
                 );
             }
+        }
+    }
+}
+
+/// The GS3-only service rows follow what the machine has fitted, and a service screen is one
+/// toggle -- plus the `<-` row on a panel that leaves lists by one.
+#[test]
+fn the_service_rows_follow_the_fitted_actuators() {
+    let mut gs3 = shapes().swap_remove(0);
+    gs3.set_service(super::fixtures::GS3_SERVICE);
+    let mut silvia = shapes().swap_remove(0);
+    silvia.set_service(ServiceCapabilities::default());
+
+    for profile in [MenuProfile::GS3, MenuProfile::for_machine(Machine::Silvia)] {
+        let full = rows(MenuId::Service, &gs3.data(), &profile);
+        let short = rows(MenuId::Service, &silvia.data(), &profile);
+        assert_eq!(short.len() + 2, full.len(), "steam fill and tea valve should have gone");
+        for reference in short.iter() {
+            assert!(full.contains(reference), "hiding a service row renumbered a row around it");
+        }
+
+        let back = usize::from(profile.back_row);
+        for action in ServiceAction::ALL {
+            let screen = rows(MenuId::ServiceScreen(action), &gs3.data(), &profile);
+            assert_eq!(screen.len(), back + 1, "{action:?} on {:?}", profile.machine);
+            assert_eq!(screen.last(), Some(&RowRef::Service));
+        }
+        for action in [ServiceAction::ServiceBoilerFill, ServiceAction::OpenTeaSolenoid] {
+            let screen = rows(MenuId::ServiceScreen(action), &silvia.data(), &profile);
+            assert!(
+                !screen.contains(&RowRef::Service),
+                "{action:?} offered a toggle on a machine without the actuator"
+            );
         }
     }
 }

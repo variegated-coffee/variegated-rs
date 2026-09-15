@@ -33,7 +33,7 @@ use variegated_controller_types::routines::core::Routine;
 use variegated_controller_types::routines::parameters::{ParameterUnit, RoutineParameter};
 use variegated_controller_types::{
     BoilerIndex, BrewActions, GroupBrewControlMode, ImprovState, MachineCommand, MachineMode,
-    RoutineIndex, Status, TemperatureType,
+    RoutineIndex, ServiceAction, Status, TemperatureType, WaterLevelType,
 };
 use variegated_machine_menu::{
     boiler_temperature_adjustable, format_value, parameter_adjustable, ParameterValues,
@@ -43,12 +43,15 @@ use variegated_menu::{Adjustable, ListGeometry, MenuStack};
 
 use crate::profile::MenuProfile;
 pub use crate::scale_calibration::ScaleCalibration;
+use crate::service::ServiceCapabilities;
 
 /// How deep the menu stack can go.
 ///
 /// Two paths reach the bottom, both **exactly four**:
 /// `Root -> Routines -> RoutineParameters -> EditParameter`, and
 /// `Root -> Schedules -> ScheduleItem -> EditScheduleTime`.
+///
+/// `Root -> Service -> ServiceScreen` is three.
 ///
 /// There is no spare level: `MenuStack::push` returns `false` on a full stack and changes
 /// nothing, so a fifth would read as a button that does nothing, which is the failure mode
@@ -144,6 +147,14 @@ pub enum MenuId {
     ScheduleItem(u32),
     /// Editing that schedule's trigger time.
     EditScheduleTime(u32),
+    /// Maintenance operations run by hand while the machine is Off.
+    Service,
+    /// One service operation's screen: a toggle, and the levels it draws on.
+    ///
+    /// A list of one row rather than a screen kind of its own, so the panels' list handling
+    /// applies unchanged -- Select toggles, Back leaves, and a panel without a back control gets
+    /// its `<-` row. Leaving it stops the operation; see `MenuMachine::pop`.
+    ServiceScreen(ServiceAction),
 }
 
 /// What shape of screen a frame is, which is what decides what buttons 1-4 do.
@@ -185,7 +196,9 @@ impl MenuId {
             | MenuId::WifiInfo
             | MenuId::Bluetooth
             | MenuId::Schedules
-            | MenuId::ScheduleItem(_) => MenuKind::List,
+            | MenuId::ScheduleItem(_)
+            | MenuId::Service
+            | MenuId::ServiceScreen(_) => MenuKind::List,
         }
     }
 
@@ -319,6 +332,12 @@ pub enum MenuItemKind {
     ///
     /// In Settings would be the wrong place for it. This is not a setting: it starts the pump.
     StartFreeBrew,
+    /// Opens the service submenu.
+    OpenService,
+    /// Opens one service operation's screen.
+    ///
+    /// Refused unless the machine is Off, which is the only mode the controller runs one in.
+    OpenServiceScreen(ServiceAction),
     /// Leaves the current menu; at the root that closes it.
     Exit,
 }
@@ -395,7 +414,31 @@ const ROOT_ITEMS: &[MenuItem] = &[
     MenuItem { label: "Free brew", kind: MenuItemKind::StartFreeBrew },
     MenuItem { label: "Schedules", kind: MenuItemKind::OpenSchedules },
     MenuItem { label: "Settings", kind: MenuItemKind::OpenSettings },
+    MenuItem { label: "Service", kind: MenuItemKind::OpenService },
     MenuItem { label: "Exit menu", kind: MenuItemKind::Exit },
+];
+
+/// Maintenance operations, each opening a screen with one toggle.
+///
+/// The two that need a fill solenoid or a tea solenoid are hidden on a machine without one --
+/// see [`crate::service`].
+pub(crate) const SERVICE_ITEMS: &[MenuItem] = &[
+    MenuItem {
+        label: crate::service::label(ServiceAction::BrewBoilerFill),
+        kind: MenuItemKind::OpenServiceScreen(ServiceAction::BrewBoilerFill),
+    },
+    MenuItem {
+        label: crate::service::label(ServiceAction::ServiceBoilerFill),
+        kind: MenuItemKind::OpenServiceScreen(ServiceAction::ServiceBoilerFill),
+    },
+    MenuItem {
+        label: crate::service::label(ServiceAction::OpenBrewSolenoid),
+        kind: MenuItemKind::OpenServiceScreen(ServiceAction::OpenBrewSolenoid),
+    },
+    MenuItem {
+        label: crate::service::label(ServiceAction::OpenTeaSolenoid),
+        kind: MenuItemKind::OpenServiceScreen(ServiceAction::OpenTeaSolenoid),
+    },
 ];
 
 /// One schedule's three rows, and only three.
@@ -528,6 +571,7 @@ pub(crate) const ALL_ITEM_TABLES: &[&[MenuItem]] = &[
     WIFI_INFO_ITEMS,
     SCHEDULE_ITEM_ITEMS,
     DISPLAY_ITEMS,
+    SERVICE_ITEMS,
 ];
 
 /// Twelve characters, and this is checked at compile time rather than trusted.
@@ -569,6 +613,7 @@ pub(crate) fn fixed_items(menu: MenuId) -> &'static [MenuItem] {
         MenuId::Water => WATER_ITEMS,
         MenuId::WifiInfo => WIFI_INFO_ITEMS,
         MenuId::Display => DISPLAY_ITEMS,
+        MenuId::Service => SERVICE_ITEMS,
         // `ScheduleItem` deliberately does not route through here. Its rows are
         // `MenuRow::ScheduleField`, not plain `MenuRow::Item`, because two of the three read
         // something out of the schedule and `value`/`info_value` see only a row.
@@ -646,6 +691,11 @@ pub struct MenuData<'a> {
     /// A `bool` rather than that field's three states: a machine does not grow a tank, so there
     /// is no transient case worth greying.
     pub tank_present: bool,
+    /// Which service operations this machine has the actuators for.
+    ///
+    /// Supplied for [`Self::tank_present`]'s reason, and it decides a list length the same way.
+    /// See [`crate::service::service_capabilities`].
+    pub service: ServiceCapabilities,
 }
 
 impl MenuData<'_> {
@@ -820,6 +870,13 @@ pub enum MenuRow<'a> {
         /// refused by the controller, and the menu closes with nothing to show for it.
         runnable: bool,
     },
+    /// The one row on a service screen, which starts and stops its operation.
+    ///
+    /// Takes its subject from the frame, like [`MenuRow::Run`].
+    ServiceToggle {
+        /// Which operation.
+        action: ServiceAction,
+    },
 }
 
 /// This panel's profile, until each firmware supplies its own.
@@ -888,6 +945,7 @@ pub fn label<'r>(row: &'r MenuRow<'_>, ctx: &MenuContext) -> &'r str {
         MenuRow::Schedule { label, .. } => label,
         MenuRow::ScheduleField { item, .. } => item.label,
         MenuRow::Run { .. } => "Run routine",
+        MenuRow::ServiceToggle { action } => crate::service::label(*action),
     }
 }
 
@@ -929,6 +987,8 @@ pub fn title<'a>(menu: MenuId, data: &MenuData<'a>) -> &'a str {
         // is, which is the same trade `EditBrewTarget` makes above.
         MenuId::ScheduleItem(_) => "Schedule",
         MenuId::EditScheduleTime(_) => "Time",
+        MenuId::Service => "Service",
+        MenuId::ServiceScreen(action) => crate::service::label(action),
     }
 }
 
@@ -948,6 +1008,10 @@ pub fn empty_label(menu: MenuId) -> &'static str {
         // was open", which are indistinguishable from here and want the same answer: better
         // than three rows drawn from a schedule that is no longer there.
         MenuId::ScheduleItem(_) => "No schedule",
+        // Both reached only directly, on a machine without the tank or the actuator: the row
+        // that opens each is hidden there.
+        MenuId::Water => "No tank",
+        MenuId::ServiceScreen(_) => "Not fitted",
         // Every other menu has fixed rows and cannot be empty. Reached only if one grows a
         // data-driven list without coming here, so it says nothing rather than guessing.
         _ => "",
@@ -1129,6 +1193,16 @@ pub struct MenuContext {
     /// ever reads `n/a`; and nothing about the machine, so it has no business on
     /// `Configuration`.
     pub data_points: PanelDataPoints,
+    /// The service operation the controller is running, as it last published.
+    ///
+    /// Not from `Status`: the controller publishes it on a watch of its own, so the service
+    /// screen shows what is actually running -- a fill that ended itself, or one the tank
+    /// interlock stopped -- rather than what was last pressed.
+    pub service_action: Option<ServiceAction>,
+    /// The supply tank's level, for the service screens. `None` without a tank or a reading.
+    pub tank_level: Option<WaterLevelType>,
+    /// The service boiler's level, for the service screens. `None` without a reading.
+    pub service_boiler_level: Option<WaterLevelType>,
 }
 
 /// What the Wi-Fi info screen reports, once staleness has been ruled out.
@@ -1143,7 +1217,7 @@ pub struct WifiInfo {
 }
 
 impl MenuContext {
-    /// Read the projection out of a status, plus the four things a status does not carry.
+    /// Read the projection out of a status, plus the things a status does not carry.
     pub fn from_status(
         status: &Status,
         wifi_pending: bool,
@@ -1151,6 +1225,7 @@ impl MenuContext {
         panel_origin: PanelOrigin,
         panel_origin_max: PanelOrigin,
         data_points: PanelDataPoints,
+        service_action: Option<ServiceAction>,
     ) -> Self {
         // Absent *or* stale reads as "nothing to report" -- see the note on `wifi`. A
         // `comms_status` with no age has never been received at all.
@@ -1177,6 +1252,11 @@ impl MenuContext {
             panel_origin,
             panel_origin_max,
             data_points,
+            service_action,
+            tank_level: status.tank_statuses.values().next().and_then(|tank| tank.water_level),
+            service_boiler_level: status
+                .get_boiler_status(STEAM_BOILER)
+                .and_then(|boiler| boiler.water_level),
         }
     }
 
@@ -1411,7 +1491,13 @@ pub fn value(row: &MenuRow, ctx: &MenuContext) -> Option<MenuValue> {
             | MenuItemKind::ScheduleTime
             | MenuItemKind::ScheduleRecurrence
             | MenuItemKind::ScheduleEnabled
+            | MenuItemKind::OpenService
             | MenuItemKind::Exit => None,
+            // `n/a` unless the machine is Off, because opening the screen is refused then --
+            // `StartFreeBrew`'s rule, inverted.
+            MenuItemKind::OpenServiceScreen(_) => {
+                (ctx.mode != MachineMode::Off).then_some(MenuValue::Text(UNAVAILABLE))
+            }
             // Nothing to show on a machine that is on -- it is a door, not a setting, and the
             // screen behind it shows the target it dials. On a machine that is *off* it says
             // so, because activating it there is refused: a row that looks pressable and does
@@ -1476,6 +1562,12 @@ pub fn value(row: &MenuRow, ctx: &MenuContext) -> Option<MenuValue> {
             Some(MenuValue::Text(NO_SENSOR))
         }
         MenuRow::Run { .. } | MenuRow::Routine { .. } => None,
+        // The machine can be switched on while this screen is open, and the controller stops
+        // the operation when it is; `n/a` then says why the toggle stopped doing anything.
+        MenuRow::ServiceToggle { .. } if ctx.mode != MachineMode::Off => {
+            Some(MenuValue::Text(UNAVAILABLE))
+        }
+        MenuRow::ServiceToggle { action } => Some(on_off(ctx.service_action == Some(*action))),
     }
 }
 
@@ -1855,6 +1947,15 @@ pub fn activate(row: &MenuRow, ctx: &MenuContext) -> MenuActivation {
             // than staying put and saying so.
             MenuItemKind::StartFreeBrew if ctx.mode != MachineMode::On => MenuActivation::Refuse,
             MenuItemKind::StartFreeBrew => MenuActivation::OpenExternal(ExternalScreen::FreeBrew),
+            MenuItemKind::OpenService => MenuActivation::Enter(MenuId::Service),
+            // Refused unless Off, where the controller would refuse the operation anyway:
+            // entering a screen whose only control cannot work is `Run`'s dead end.
+            MenuItemKind::OpenServiceScreen(_) if ctx.mode != MachineMode::Off => {
+                MenuActivation::Refuse
+            }
+            MenuItemKind::OpenServiceScreen(action) => {
+                MenuActivation::Enter(MenuId::ServiceScreen(action))
+            }
             MenuItemKind::Exit => MenuActivation::Pop,
         },
 
@@ -1950,6 +2051,15 @@ pub fn activate(row: &MenuRow, ctx: &MenuContext) -> MenuActivation {
         // the controller, which would close the menu and do nothing visible.
         MenuRow::Run { runnable: false, .. } => MenuActivation::Refuse,
         MenuRow::Run { index, .. } => MenuActivation::RunRoutine(*index),
+
+        MenuRow::ServiceToggle { .. } if ctx.mode != MachineMode::Off => MenuActivation::Refuse,
+        // The opposite of what the value column shows. Another operation running is "not this
+        // one", so the press starts this one and the controller replaces the other.
+        MenuRow::ServiceToggle { action } => {
+            MenuActivation::Command(MachineCommand::SetServiceAction(
+                if ctx.service_action == Some(*action) { None } else { Some(*action) },
+            ))
+        }
     }
 }
 
@@ -2076,7 +2186,9 @@ pub fn confirm_editor(menu: MenuId, value: f32, config: &MenuConfig) -> Option<M
         | MenuId::WifiInfo
         | MenuId::Bluetooth
         | MenuId::Schedules
-        | MenuId::ScheduleItem(_) => None,
+        | MenuId::ScheduleItem(_)
+        | MenuId::Service
+        | MenuId::ServiceScreen(_) => None,
     }
 }
 

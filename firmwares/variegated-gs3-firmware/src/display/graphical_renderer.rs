@@ -333,6 +333,7 @@ impl GraphicalDisplayState {
             self.shared_state.panel_origin(),
             crate::menu::PANEL_ORIGIN_MAX,
             self.shared_state.panel_data_points(),
+            self.shared_state.menu.service_action,
         );
         let ssid = MenuContext::wifi_ssid(&self.shared_state.status);
 
@@ -416,6 +417,41 @@ impl GraphicalDisplayState {
             }
         }
 
+        // A service screen's levels, in the row slots under its one toggle: not rows, so never
+        // highlighted, and coloured the way the status strip's tank and boiler marks are --
+        // green for water, red for empty, faint for no reading.
+        let readouts = menu::service_readouts(screen.id, &data, &ctx);
+        for (slot, readout) in readouts.iter().enumerate() {
+            let row_y = menu_first_row_y + (screen.rows.len() + slot) as i32 * MENU_ROW_HEIGHT;
+            type_scale::STEP_OTHER
+                .font()
+                .render_aligned(
+                    format_args!("{}", readout.label()),
+                    Point::new(f.x + 6, row_y + MENU_ROW_BASELINE),
+                    VerticalPosition::Baseline,
+                    HorizontalAlignment::Left,
+                    FontColor::Transparent(palette::INK_MUTED),
+                    display,
+                )
+                .ok();
+            let colour = match readout.state() {
+                menu::LevelState::Ok => palette::OK,
+                menu::LevelState::Low => palette::DANGER,
+                menu::LevelState::Unknown => palette::INK_FAINT,
+            };
+            type_scale::STATE_WORD
+                .font()
+                .render_aligned(
+                    format_args!("{}", readout.word()),
+                    Point::new(f.x + EFFECTIVE_WIDTH - 6, row_y + MENU_ROW_BASELINE),
+                    VerticalPosition::Baseline,
+                    HorizontalAlignment::Right,
+                    FontColor::Transparent(colour),
+                    display,
+                )
+                .ok();
+        }
+
         // A scrollbar, in the reserved column, only when the list does not fit: `ListNav::thumb`
         // answers `None` in that case, so the two static menus never draw one and the routines
         // list -- the first menu here that can exceed four rows -- does. Without it nothing on
@@ -444,6 +480,9 @@ impl GraphicalDisplayState {
         // its rows on context now, has nowhere to say it at all.
         let hint = if matches!(screen.id, MenuId::Routines) {
             "1 Up  2 Down  3 Select, hold Run  4 Back"
+        } else if matches!(screen.id, MenuId::ServiceScreen(_)) {
+            // One row, so 1 and 2 do nothing; and 4 stops what 3 started as well as leaving.
+            "3 Start/Stop   4 Stop and back"
         } else {
             "1 Up   2 Down   3 Select   4 Back"
         };

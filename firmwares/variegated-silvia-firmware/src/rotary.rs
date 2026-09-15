@@ -11,7 +11,7 @@ use embedded_hal::digital::InputPin;
 use embedded_hal_async::digital::Wait;
 use variegated_controller_types::{
     Configuration, InputCommand, MachineCommand, MachineDefinition, MachineMode, RoutineIndex,
-    Status,
+    ServiceAction, Status,
 };
 use crate::{RoutineRepository, StatusSubscriber, ConfigurationSubscriber};
 use variegated_machine_menu::{
@@ -228,6 +228,15 @@ pub(crate) struct RotaryController<'a, C, const N: usize> where
     /// item and the press path is synchronous -- the store's lock must not be taken in the
     /// event handler, for the reason the routine repository's is not.
     pending_schedule_change: Option<(u32, ScheduleChange)>,
+    /// The service operation the controller publishes as running.
+    service_action_receiver: embassy_sync::watch::Receiver<
+        'a,
+        SyncSendRawMutex,
+        Option<ServiceAction>,
+        { variegated_controller_lib::command::service::SERVICE_ACTION_WATCH_RECEIVERS },
+    >,
+    /// Its last value, for the service screen's toggle.
+    service_action: Option<ServiceAction>,
 }
 
 impl<'a, C, const N: usize> RotaryController<'a, C, N>
@@ -244,6 +253,12 @@ where
         configuration_receiver: ConfigurationSubscriber,
         input_receiver: embassy_sync::channel::Receiver<'a, SyncSendRawMutex, InputCommand, 4>,
         schedule_store: &'static crate::ScheduleStoreMutex,
+        service_action_receiver: embassy_sync::watch::Receiver<
+            'a,
+            SyncSendRawMutex,
+            Option<ServiceAction>,
+            { variegated_controller_lib::command::service::SERVICE_ACTION_WATCH_RECEIVERS },
+        >,
     ) -> Self {
         let status = UIStatus::default();
 
@@ -269,6 +284,8 @@ where
             menu_routine: None,
             menu_schedules: None,
             pending_schedule_change: None,
+            service_action_receiver,
+            service_action: None,
         }
     }
 
@@ -321,7 +338,11 @@ where
             &self.current_status,
             self.machine_definition,
         );
-        let ctx = Self::menu_context(&self.current_status, self.current_configuration.as_ref());
+        let ctx = Self::menu_context(
+            &self.current_status,
+            self.current_configuration.as_ref(),
+            self.service_action,
+        );
         let ssid = MenuContext::wifi_ssid(&self.current_status);
 
         if let Some(screen) = menu.screen(&data, &Self::PANEL) {
@@ -478,6 +499,11 @@ where
             // away under the cursor. This machine has no tank in any case, so the `Water`
             // submenu never appears on it.
             tank_present: definition.is_some_and(variegated_menu_content::tank_present),
+            // `None` reads as nothing fitted, for the same reason. This machine has neither a
+            // fill solenoid nor a tea solenoid, so only brew fill and brew valve appear.
+            service: definition
+                .map(variegated_menu_content::service_capabilities)
+                .unwrap_or_default(),
         }
     }
 
@@ -489,8 +515,12 @@ where
     /// The projection of `Status` the menu reads.
     ///
     /// The two panel-local settings are `Default`: the trim and the data-point ranking are the
-    /// GS3's TFT, and `visible_on` keeps their rows off this machine entirely.
-    fn menu_context(status: &Status, configuration: Option<&Configuration>) -> MenuContext {
+    /// GS3's TFT, and their rows do nothing on this panel.
+    fn menu_context(
+        status: &Status,
+        configuration: Option<&Configuration>,
+        service_action: Option<ServiceAction>,
+    ) -> MenuContext {
         MenuContext::from_status(
             status,
             false,
@@ -498,6 +528,7 @@ where
             Default::default(),
             Default::default(),
             Default::default(),
+            service_action,
         )
     }
 
@@ -515,7 +546,11 @@ where
                 &self.current_status,
                 self.machine_definition,
             );
-            let ctx = Self::menu_context(&self.current_status, self.current_configuration.as_ref());
+            let ctx = Self::menu_context(
+                &self.current_status,
+                self.current_configuration.as_ref(),
+                self.service_action,
+            );
             menu.handle(intent, &data, &ctx, &Self::PANEL)
         };
 
@@ -555,7 +590,7 @@ where
                 self.status.state = UIState::ManualBrew;
             }
             // This panel has no trim to persist and no data-point ranking to apply -- both are
-            // the GS3's TFT, and `visible_on` keeps those rows off this machine entirely.
+            // the GS3's TFT, so those rows have nothing to write here.
             MenuEffect::Persist(setting) => {
                 warn!("Menu: this panel has no setting to persist ({:?})", setting)
             }
@@ -843,6 +878,29 @@ where
 
                     // Update previous brewing state for next iteration
                     self.previous_brewing_state = current_brewing;
+
+                    // A service screen's toggle and levels change without a press -- a fill
+                    // stopped by the controller, the machine switched on, the tank running
+                    // dry -- and the renderer only sees what is published. Re-resolve while a
+                    // menu is open, and send only when the screen actually changed, so the ten
+                    // statuses a second do not each wake the display.
+                    if let Some(action) = self.service_action_receiver.try_changed() {
+                        self.service_action = action;
+                    }
+                    if self.menu_open() && matches!(self.menu.top(), Some(MenuId::ServiceScreen(_))) {
+                        let before = match &self.status.state {
+                            UIState::Menu(screen) => Some(screen.clone()),
+                            _ => None,
+                        };
+                        self.publish_menu_screen();
+                        let changed = matches!(
+                            &self.status.state,
+                            UIState::Menu(screen) if before.as_ref() != Some(screen)
+                        );
+                        if changed {
+                            self.ui_status_sender.send(self.status.clone()).await;
+                        }
+                    }
                 }
                 RotaryEvent::Configuration(configuration_update) => {
                     // Configuration update received - store the latest configuration
