@@ -53,6 +53,7 @@ pub mod context;
 pub mod group;
 pub mod interlocks;
 pub mod pump;
+pub mod service;
 pub mod shot;
 pub mod status;
 pub mod stores;

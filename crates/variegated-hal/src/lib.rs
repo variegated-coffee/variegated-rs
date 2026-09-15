@@ -7,7 +7,7 @@ use async_trait::async_trait;
 use defmt::Format;
 use embassy_sync::blocking_mutex::raw::RawMutex;
 use embassy_sync::watch::Receiver;
-pub use variegated_controller_types::{DutyCycleType, FlowRateType, HexadecimalDutyCycleType, InputVolumeType, MixingProportionType, PressureType, TemperatureType, ValveOpenType, WaterLevelType};
+pub use variegated_controller_types::{DutyCycleType, FlowRateType, HexadecimalDutyCycleType, InputVolumeType, MixingProportionType, PressureType, ServiceAction, TemperatureType, ValveOpenType, WaterLevelType};
 
 /// Mutex type for cross-core and cross-executor synchronization
 ///
@@ -117,6 +117,15 @@ pub enum WaterTapMechanismError {
     InterlockError,
     NotSupportedError,
     UnknownError,
+}
+
+/// Why a [`ServiceMechanism`] refused an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Format)]
+pub enum ServiceMechanismError {
+    /// The pump or a solenoid the operation needs is claimed by a brew or a water tap.
+    Busy,
+    /// This machine has no actuator the operation needs.
+    NotFitted,
 }
 
 pub struct Boiler<'a, M: RawMutex, const N: usize> {
@@ -755,6 +764,28 @@ pub trait WaterTapMechanism {
 
     fn get_pump_duty_cycle(&self) -> Option<HexadecimalDutyCycleType>;
     fn get_dispensing_state(&self) -> bool;
+}
+
+/// Maintenance operations run by hand while the machine is Off: filling a boiler, opening a
+/// solenoid.
+///
+/// A primitive of its own rather than a brew or a tap with odd arguments. The controller asks for
+/// an operation by name, and the mechanism owns what it means: which solenoids open and what the
+/// pump runs at. Whether one may run at all -- machine mode, the tank interlock, when a fill is
+/// full -- is the controller's policy and does not live here.
+///
+/// An operation holds its actuators exclusively until it is stopped. Brew, tap and fill requests
+/// made meanwhile are not actuated.
+#[async_trait]
+pub trait ServiceMechanism {
+    /// Start `Some(operation)`, replacing any running one, or with `None` release everything.
+    async fn set_operation(&mut self, operation: Option<ServiceAction>) -> Result<(), ServiceMechanismError>;
+
+    /// The operation holding the actuators, if any.
+    fn get_operation(&self) -> Option<ServiceAction>;
+
+    /// Whether this machine has the actuators `operation` needs.
+    fn supports(&self, operation: ServiceAction) -> bool;
 }
 
 pub trait ValveMechanism {

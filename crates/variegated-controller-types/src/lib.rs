@@ -96,6 +96,7 @@ pub mod peripherals;
 pub mod routines;
 pub mod panel;
 pub mod schedule;
+pub mod service_action;
 pub mod shot_log;
 // `shot_state` is gone from here. It was an implementation -- a state machine with a
 // threshold policy -- living in the crate that holds types, and it was put here only
@@ -124,6 +125,7 @@ pub use routines::core::*;
 pub use routines::parameters::*;
 pub use routines::steps::*;
 pub use schedule::*;
+pub use service_action::*;
 pub use wifi::*;
 pub use shot_log::*;
 pub use shot_upload::*;

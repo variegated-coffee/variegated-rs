@@ -31,7 +31,7 @@ use variegated_controller_types::timezone::TimezoneSetting;
 use variegated_controller_types::wifi::StoredWifiCredentials;
 use variegated_controller_types::{
     BoilerIndex, CommsStatus, GroupIndex, HeatingElementContentionStrategy, MachineCommand,
-    MachineMode, PumpConfiguration, ScaleSelector, SteamWandIndex, StorageCommand,
+    MachineMode, PumpConfiguration, ScaleSelector, ServiceAction, SteamWandIndex, StorageCommand,
     TankConfiguration, TankIndex, ValveOpenType, WaterDispersalPumpStrategy, WaterTapIndex,
 };
 use variegated_log::{log_error, log_info, log_warn};
@@ -44,7 +44,7 @@ use crate::shot_log_query::ShotLogQuery;
 use super::access::{ConfigurationAccess, TargetOutcome};
 use super::group::GroupAccess;
 use super::pump::PumpQuantity;
-use super::{bluetooth, connectivity, shot, stores, ScaleAction};
+use super::{bluetooth, connectivity, service, shot, stores, ScaleAction};
 
 /// Everything the shared dispatcher needs from a machine.
 ///
@@ -556,6 +556,129 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
         }
     }
 
+    // ---- Service operations -----------------------------------------------------------
+
+    /// The machine's current mode.
+    fn machine_mode(&self) -> MachineMode;
+
+    /// The service operation this controller has started, if any.
+    fn service_action_mut(&mut self) -> &mut Option<ServiceAction>;
+
+    /// Where the running service operation is published, for a panel to show.
+    ///
+    /// A `Watch` for the reason [`Self::identify_publisher`] is one: only the latest value
+    /// matters. `None` on a machine with no panel wired for it.
+    fn service_action_publisher(
+        &self,
+    ) -> Option<
+        &embassy_sync::watch::Sender<
+            'a,
+            Self::ChannelM,
+            Option<ServiceAction>,
+            { service::SERVICE_ACTION_WATCH_RECEIVERS },
+        >,
+    >;
+
+    /// Hand the operation to the machine mechanism, or release it with `None`.
+    ///
+    /// The mechanism owns what an operation means in actuators; this only relays the request.
+    /// A mechanism that refuses answers with the reason, and a machine with no service
+    /// mechanism answers `NotFitted` to every start.
+    async fn actuate_service_action(
+        &mut self,
+        action: Option<ServiceAction>,
+    ) -> Result<(), service::ServiceRefusal>;
+
+    /// What [`service::refusal`] needs to know about the machine right now.
+    fn service_gate(&mut self) -> service::ServiceGate {
+        let tank_empty = self.is_tank_empty();
+        service::ServiceGate {
+            mode: self.machine_mode(),
+            busy: self.is_busy(),
+            tank_blocks: super::interlocks::should_block_water_operation(
+                self.machine_config(),
+                tank_empty,
+                false,
+            ),
+        }
+    }
+
+    /// `SetServiceAction`.
+    async fn set_service_action(&mut self, requested: Option<ServiceAction>) {
+        let Some(action) = requested else {
+            self.end_service_action().await;
+            return;
+        };
+        if *self.service_action_mut() == Some(action) {
+            return;
+        }
+        let gate = self.service_gate();
+        if let Some(refusal) = service::refusal(action, gate) {
+            self.note_service_refusal(refusal);
+            return;
+        }
+        match self.actuate_service_action(Some(action)).await {
+            Ok(()) => {
+                log_info!("Service operation started: {:?}", action);
+                self.publish_service_action(Some(action));
+            }
+            Err(refusal) => self.note_service_refusal(refusal),
+        }
+    }
+
+    /// Stop the running service operation if the machine no longer allows it.
+    ///
+    /// Called on every tick before the control loops, so an operation cannot outlive the
+    /// machine being switched on by even one pass of the heaters.
+    async fn supervise_service_action(&mut self) {
+        let Some(action) = *self.service_action_mut() else {
+            return;
+        };
+        let gate = self.service_gate();
+        if let Some(refusal) = service::refusal(action, gate) {
+            self.note_service_refusal(refusal);
+            self.end_service_action().await;
+        }
+    }
+
+    /// Release the running service operation, if any, and say so.
+    async fn end_service_action(&mut self) {
+        if self.service_action_mut().is_none() {
+            return;
+        }
+        // Releasing cannot be refused; the result only exists for starts.
+        let _ = self.actuate_service_action(None).await;
+        log_info!("Service operation stopped");
+        self.publish_service_action(None);
+    }
+
+    /// Record the running operation and tell the panel.
+    fn publish_service_action(&mut self, action: Option<ServiceAction>) {
+        *self.service_action_mut() = action;
+        if let Some(publisher) = self.service_action_publisher() {
+            publisher.send(action);
+        }
+    }
+
+    /// Log a refused or stopped service operation, and announce an empty tank on the panel.
+    ///
+    /// Only the tank is announced. The panel shows the other refusals before they can happen --
+    /// its service rows read `n/a` unless the machine is Off -- and `RefusalReason` has no words
+    /// for them.
+    fn note_service_refusal(&mut self, refusal: service::ServiceRefusal) {
+        log_warn!("Service operation refused: {}", refusal.interlock());
+        match refusal {
+            service::ServiceRefusal::TankEmpty => {
+                self.note_refusal(refusal.interlock(), crate::command::shot::RefusalReason::TankEmpty)
+            }
+            _ => variegated_log::emit_event(
+                variegated_controller_types::debug::DebugEvent::InterlockTripped {
+                    interlock: variegated_controller_types::debug::name(refusal.interlock()),
+                },
+            ),
+        }
+    }
+
     /// `SetGroupPumpConfiguration`.
     async fn set_group_pump_configuration(&mut self, index: GroupIndex, config: PumpConfiguration);
     /// `SetWaterTapPumpConfiguration`.
@@ -826,6 +949,9 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
             MachineCommand::SetTankConfiguration(index, config) => {
                 self.set_tank_configuration(index, config).await
             }
+
+            // ---- Service operations ----
+            MachineCommand::SetServiceAction(action) => self.set_service_action(action).await,
 
             // ---- The rest ----
             MachineCommand::UpdateCommsStatus(status) => self.set_comms_status(status),

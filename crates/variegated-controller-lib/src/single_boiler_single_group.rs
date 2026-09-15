@@ -14,7 +14,8 @@ use embassy_time::{Instant, Timer, with_timeout};
 use heapless::index_map::FnvIndexMap;
 use movavg::MovAvg;
 use variegated_control_algorithm::pid::{PidCtrl, PidIn, PidOut};
-use variegated_hal::{Boiler, Group, Tank, PeripheralRegistry};
+use variegated_hal::{Boiler, Group, Tank, PeripheralRegistry, ServiceMechanism, ServiceMechanismError};
+use variegated_controller_types::ServiceAction;
 use variegated_controller_types::{BoilerControlMode, BoilerControlState, BoilerIndex, BoilerStatus, BrewStatus, CommsStatus, Configuration, DutyCycleType, FlowRateType, GroupIndex, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, GroupBrewControlState, PidParameters, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, MachineMode, Output, PumpOutput, SteamWandIndex, ValveOpenType, WaterTapIndex, WaterDispersalPumpStrategy, RoutineIndex, SingleBoilerSingleGroupControllerState, Status, MachineDefinition, TankStatus, WaterLevelType, RoutineParameters, OutputVolumeType, StorageCommand};
 use crate::command;
 use crate::command::pump::{PumpLoopContext, PumpQuantity};
@@ -229,6 +230,14 @@ pub struct SingleBoilerSingleGroupController<
     // should extend it rather than queue behind it. `None` on a machine with no display to
     // flash, in which case Identify does nothing, which the Improv spec explicitly allows.
     identify_publisher: Option<embassy_sync::watch::Sender<'a, ChannelM, Instant, 2>>,
+    // What carries out `SetServiceAction`. `None` refuses every service operation.
+    service_mechanism: Option<alloc::boxed::Box<dyn ServiceMechanism + 'a>>,
+    // The service operation this controller started, if any.
+    service_action: Option<ServiceAction>,
+    // Where the running service operation goes, for the panel's service screen.
+    service_action_publisher: Option<
+        embassy_sync::watch::Sender<'a, ChannelM, Option<ServiceAction>, { command::service::SERVICE_ACTION_WATCH_RECEIVERS }>,
+    >,
     // Raised by `AppDebugOp::ClearWifiCredentials`. Not a `MachineCommand`, so it has no route
     // into `handle_command` and is polled in the task loop instead. A `Signal` because the
     // request carries no payload and two clears in a row are one clear.
@@ -335,6 +344,12 @@ impl<
         >,
         // Where `IdentifyMachine` goes. `None` on a machine with no display to flash.
         identify_publisher: Option<embassy_sync::watch::Sender<'a, ChannelM, Instant, 2>>,
+        // What carries out `SetServiceAction`. `None` refuses every service operation.
+        service_mechanism: Option<alloc::boxed::Box<dyn ServiceMechanism + 'a>>,
+        // Where the running service operation goes. `None` on a machine with no panel for it.
+        service_action_publisher: Option<
+            embassy_sync::watch::Sender<'a, ChannelM, Option<ServiceAction>, { command::service::SERVICE_ACTION_WATCH_RECEIVERS }>,
+        >,
         // Raised by the debug op that forgets the stored network. Not an `Option`: every
         // machine has a credential store.
         clear_wifi_credentials_signal: &'static embassy_sync::signal::Signal<
@@ -405,6 +420,9 @@ impl<
             wifi_publish_pending: false,
             wifi_provisioning_sender,
             identify_publisher,
+            service_mechanism,
+            service_action: None,
+            service_action_publisher,
             clear_wifi_credentials_signal,
             wifi_credentials_publisher,
             shot_upload_store: crate::settings::OwnedStore(shot_upload_store),
@@ -699,6 +717,10 @@ impl<
                     }
                 }
             }
+
+            // Service operations, before the control targets: a machine switched On this pass
+            // must not heat or brew with an operation still holding the actuators.
+            self.supervise_service_action().await;
 
             let (actual_boiler_control_target, actual_pump_control_target) = self.get_control_targets();
 
@@ -1907,6 +1929,40 @@ impl<
         &self,
     ) -> Option<Sender<'a, Self::ChannelM, crate::command::shot::RefusalReason, 2>> {
         self.refusal_sender
+    }
+
+    fn machine_mode(&self) -> MachineMode {
+        self.configuration.ephemeral.mode
+    }
+
+    fn service_action_mut(&mut self) -> &mut Option<ServiceAction> {
+        &mut self.service_action
+    }
+
+    fn service_action_publisher(
+        &self,
+    ) -> Option<
+        &embassy_sync::watch::Sender<
+            'a,
+            Self::ChannelM,
+            Option<ServiceAction>,
+            { command::service::SERVICE_ACTION_WATCH_RECEIVERS },
+        >,
+    > {
+        self.service_action_publisher.as_ref()
+    }
+
+    async fn actuate_service_action(
+        &mut self,
+        action: Option<ServiceAction>,
+    ) -> Result<(), command::service::ServiceRefusal> {
+        let Some(mechanism) = &mut self.service_mechanism else {
+            return if action.is_some() { Err(command::service::ServiceRefusal::NotFitted) } else { Ok(()) };
+        };
+        mechanism.set_operation(action).await.map_err(|error| match error {
+            ServiceMechanismError::Busy => command::service::ServiceRefusal::Busy,
+            ServiceMechanismError::NotFitted => command::service::ServiceRefusal::NotFitted,
+        })
     }
 
     type BluetoothSink = crate::settings::OwnedStore<BluetoothStoreT>;

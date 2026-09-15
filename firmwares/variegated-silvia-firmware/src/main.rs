@@ -46,7 +46,7 @@ use variegated_controller_lib::single_boiler_single_group::{SingleBoilerSingleGr
 use variegated_ads124s08::registers::{IDACMagnitude, IDACMux, Mux, PGAGain, ReferenceInput};
 use variegated_hal::adc::ads124s08::Ads124S08Sensor;
 use variegated_hal::adc::ads124s08::MeasurementType::{RatiometricLowSide, SingleEnded};
-use variegated_hal::machine_mechanism::single_boiler_mechanism::{SingleBoilerBrewMechanism, SingleBoilerMechanism};
+use variegated_hal::machine_mechanism::single_boiler_mechanism::{SingleBoilerBrewMechanism, SingleBoilerMechanism, SingleBoilerServiceMechanism};
 use embassy_rp::bind_interrupts;
 #[cfg(feature = "gravity")]
 use embassy_rp::i2c::I2c;
@@ -772,6 +772,15 @@ static SHOT_UPLOAD_CONFIG_WATCH: StaticCell<Watch<SyncSendRawMutex, ShotUploadCo
 /// leaving the deferred initialisation alone keeps this line out of a diff about scales.
 /// Sized `2` to match the dual boiler, though only one receiver is ever taken.
 static IDENTIFY_WATCH: StaticCell<Watch<SyncSendRawMutex, embassy_time::Instant, 2>> = StaticCell::new();
+/// The running service operation, published by the controller for the rotary task's service
+/// screen.
+static SERVICE_ACTION_WATCH: StaticCell<
+    Watch<
+        SyncSendRawMutex,
+        Option<variegated_controller_types::ServiceAction>,
+        { variegated_controller_lib::command::service::SERVICE_ACTION_WATCH_RECEIVERS },
+    >,
+> = StaticCell::new();
 /// Raised by `AppDebugOp::ClearWifiCredentials`, drained by the controller.
 ///
 /// A plain `static` rather than a `StaticCell`, unlike its neighbours: `Signal::new` is
@@ -1085,6 +1094,7 @@ async fn main_task(spawner: Spawner) -> ! {
     let wifi_credentials_watch = WIFI_CREDENTIALS_WATCH.init(Watch::new());
     let shot_upload_config_watch = SHOT_UPLOAD_CONFIG_WATCH.init(Watch::new());
     let identify_watch = IDENTIFY_WATCH.init(Watch::new());
+    let service_action_watch = SERVICE_ACTION_WATCH.init(Watch::new());
 
     info!("Configuration loaded");
     
@@ -1176,6 +1186,7 @@ async fn main_task(spawner: Spawner) -> ! {
     let mechanism = SingleBoilerMechanism::new(pump, solenoid);
     let mechanism_mutex: &Mutex<_, _> = MECHANISM_MUTEX.init(Mutex::new(mechanism));
     let brew_mechanism = SingleBoilerBrewMechanism::new(mechanism_mutex);
+    let service_mechanism = SingleBoilerServiceMechanism::new(mechanism_mutex);
 
     let flow_meter_p = flow_meter_peripherals!(p);
 
@@ -1596,6 +1607,8 @@ async fn main_task(spawner: Spawner) -> ! {
         sd_card_present,
         shot_log_query_sender,
         Some(identify_watch.sender()),
+        Some(Box::new(service_mechanism)),
+        Some(service_action_watch.sender()),
         &CLEAR_WIFI_CREDENTIALS_REQUEST,
     )
     .with_checkin(MONITOR.claim(CheckinId::Controller));

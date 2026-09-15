@@ -19,7 +19,9 @@ use crate::pump_transfer::{PumpPidEngagement, PumpPidTransfer};
 use variegated_hal::{Boiler, Group, WaterTap, Tank, PeripheralRegistry};
 #[cfg(feature = "pwm-steam-valve")]
 use variegated_hal::SteamWand;
-use variegated_hal::machine_mechanism::dual_boiler_mechanism::DualBoilerFillMechanism;
+use variegated_hal::machine_mechanism::dual_boiler_mechanism::{DualBoilerFillMechanism, LevelHold};
+use variegated_hal::{ServiceMechanism, ServiceMechanismError};
+use variegated_controller_types::ServiceAction;
 use variegated_controller_types::{BoilerControlMode, BoilerIndex, BoilerStatus, SteamWandIndex, ValveOpenType, WaterTapIndex, BrewStatus, CommsStatus, Configuration, DutyCycleType, FillConfiguration, FlowRateType, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, PidParameters, GroupIndex, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, Output, PumpOutput, RoutineIndex, Status, StorageCommand, WaterLevelType, WaterDispersalPumpStrategy, WaterTapStatus, TankStatus, RoutineParameters, MachineMode, OutputVolumeType};
 use variegated_controller_types::MachineDefinition;
 // `ValveOpenType` is imported unconditionally above: the shared dispatcher names it in
@@ -90,6 +92,12 @@ pub struct DualBoilerSingleGroupController<
     steam_wand: SteamWand,
     tank: Option<Tank<'a, TankM, N_WATCH>>,
     fill_mechanism: Option<DualBoilerFillMechanism<'a, FillM>>,
+    service_mechanism: Option<alloc::boxed::Box<dyn ServiceMechanism + 'a>>,
+    // The service operation this controller started, if any. The mechanism holds the actuators;
+    // this is what the policy and the panel read.
+    service_action: Option<ServiceAction>,
+    // When a service boiler fill started from the panel counts as full.
+    service_level_hold: LevelHold,
 
     // Control systems
     brew_boiler_pid: PidCtrl<f32>,
@@ -249,6 +257,11 @@ pub struct DualBoilerSingleGroupController<
     // `None` on a machine with no display wired for it, in which case Identify does nothing,
     // which the Improv spec explicitly allows.
     identify_publisher: Option<watch::Sender<'a, ChannelM, Instant, 2>>,
+    // Where the running service operation goes, for the panel's service screen. A `Watch` for
+    // the reason `identify_publisher` is one. `None` on a machine with no panel wired for it.
+    service_action_publisher: Option<
+        watch::Sender<'a, ChannelM, Option<ServiceAction>, { command::service::SERVICE_ACTION_WATCH_RECEIVERS }>,
+    >,
     // Raised by `AppDebugOp::ClearWifiCredentials`, which reaches this processor's debug task
     // rather than the command channel -- it is not a machine command, so it has no route into
     // `handle_command` and is polled in the task loop instead.
@@ -448,6 +461,12 @@ impl<
         >,
         // Where `IdentifyMachine` goes. `None` on a machine with no display to flash.
         identify_publisher: Option<watch::Sender<'a, ChannelM, Instant, 2>>,
+        // What carries out `SetServiceAction`. `None` refuses every service operation.
+        service_mechanism: Option<alloc::boxed::Box<dyn ServiceMechanism + 'a>>,
+        // Where the running service operation goes. `None` on a machine with no panel for it.
+        service_action_publisher: Option<
+            watch::Sender<'a, ChannelM, Option<ServiceAction>, { command::service::SERVICE_ACTION_WATCH_RECEIVERS }>,
+        >,
         // Raised by the debug op that forgets the stored network. Not an `Option`, unlike its
         // neighbours: every machine has a credential store, so there is no machine for which
         // this does not apply.
@@ -521,6 +540,10 @@ impl<
             wifi_publish_pending: false,
             wifi_provisioning_sender,
             identify_publisher,
+            service_mechanism,
+            service_action: None,
+            service_level_hold: LevelHold::new(),
+            service_action_publisher,
             clear_wifi_credentials_signal,
             wifi_credentials_publisher,
             shot_upload_store: crate::settings::LockedStore(shot_upload_store),
@@ -877,6 +900,11 @@ impl<
                     }
                 }
             }
+
+            // Service operations, before the control loops: a machine switched On this pass must
+            // not heat or brew with an operation still holding the actuators.
+            self.supervise_service_action().await;
+            self.update_service_boiler_fill_operation().await;
 
             let next_pid_update = Instant::now();
             let delta_t = (next_pid_update - last_pid_update).as_millis() as f32;
@@ -1443,6 +1471,38 @@ impl<
                     allow_continue,
                 ).await;
             }
+        }
+    }
+
+    /// End a service boiler fill once the boiler reads full.
+    ///
+    /// By the same rule as the automatic fill -- the level held at or above `fill_threshold` for
+    /// `LevelHold`'s interval -- so a hand-started fill stops where an automatic one would.
+    /// Ends at once with no level reading or no threshold, rather than pumping blind.
+    async fn update_service_boiler_fill_operation(&mut self) {
+        if self.service_action != Some(ServiceAction::ServiceBoilerFill) {
+            self.service_level_hold.reset();
+            return;
+        }
+        let fill_threshold = self.configuration.persistent.steam_boiler.fill_config
+            .as_ref()
+            .and_then(|cfg| cfg.fill_threshold);
+        let full = match (self.steam_boiler.get_water_level(), fill_threshold) {
+            (Some(level), Some(threshold)) => {
+                self.service_level_hold.observe(level, threshold, Instant::now())
+            }
+            (None, _) => {
+                log_warn!("Service boiler fill stopped: no level reading");
+                true
+            }
+            (_, None) => {
+                log_warn!("Service boiler fill stopped: no fill threshold configured");
+                true
+            }
+        };
+        if full {
+            self.service_level_hold.reset();
+            self.end_service_action().await;
         }
     }
 
@@ -2327,6 +2387,40 @@ impl<
         &self,
     ) -> Option<Sender<'a, Self::ChannelM, crate::command::shot::RefusalReason, 2>> {
         self.refusal_sender
+    }
+
+    fn machine_mode(&self) -> MachineMode {
+        self.configuration.ephemeral.mode
+    }
+
+    fn service_action_mut(&mut self) -> &mut Option<ServiceAction> {
+        &mut self.service_action
+    }
+
+    fn service_action_publisher(
+        &self,
+    ) -> Option<
+        &embassy_sync::watch::Sender<
+            'a,
+            Self::ChannelM,
+            Option<ServiceAction>,
+            { command::service::SERVICE_ACTION_WATCH_RECEIVERS },
+        >,
+    > {
+        self.service_action_publisher.as_ref()
+    }
+
+    async fn actuate_service_action(
+        &mut self,
+        action: Option<ServiceAction>,
+    ) -> Result<(), command::service::ServiceRefusal> {
+        let Some(mechanism) = &mut self.service_mechanism else {
+            return if action.is_some() { Err(command::service::ServiceRefusal::NotFitted) } else { Ok(()) };
+        };
+        mechanism.set_operation(action).await.map_err(|error| match error {
+            ServiceMechanismError::Busy => command::service::ServiceRefusal::Busy,
+            ServiceMechanismError::NotFitted => command::service::ServiceRefusal::NotFitted,
+        })
     }
 
     type BluetoothSink = crate::settings::LockedStore<'static, StorageM, BluetoothStoreT>;

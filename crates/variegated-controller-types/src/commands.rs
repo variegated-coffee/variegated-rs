@@ -372,6 +372,22 @@ pub enum MachineCommand {
     ///
     /// Persistent, saved immediately.
     SetTankConfiguration(TankIndex, crate::configuration::TankConfiguration),
+
+    /// Start a maintenance operation, or with `None` stop the one running.
+    ///
+    /// **Appended, not inserted**, for the reason [`Self::ControlScaleTimer`] gives above.
+    ///
+    /// Accepted only while the machine is Off, and switching it on stops the operation: these
+    /// exist to move water with the heaters off, such as refilling a drained boiler. There is no
+    /// timeout. A service boiler fill ends itself once the level reads full, and the others run
+    /// until stopped.
+    ///
+    /// One `Option` rather than a start/stop pair, so `None` stops *whatever* is running,
+    /// including an operation started from another surface. A panel sends it when its service
+    /// screen is left.
+    ///
+    /// Not persisted.
+    SetServiceAction(Option<crate::service_action::ServiceAction>),
 }
 
 impl MachineCommand {
@@ -453,6 +469,7 @@ impl MachineCommand {
             MachineCommand::SetPreventStartOnEmptyTank(_) => "SetPreventStartOnEmptyTank",
             MachineCommand::SetAllowContinueOnEmptyTank(_) => "SetAllowContinueOnEmptyTank",
             MachineCommand::SetTankConfiguration(_, _) => "SetTankConfiguration",
+            MachineCommand::SetServiceAction(_) => "SetServiceAction",
         }
     }
 }
@@ -546,6 +563,7 @@ impl defmt::Format for MachineCommand {
             MachineCommand::SetTankConfiguration(index, config) => {
                 defmt::write!(f, "SetTankConfiguration({}, {:?})", index, config)
             }
+            MachineCommand::SetServiceAction(action) => defmt::write!(f, "SetServiceAction({:?})", action),
         }
     }
 }

@@ -316,7 +316,14 @@ use crate::Status;
 ///   field and resets nothing — the trap `0x90` and `0x93` fell into. `UPLINK_SCHEMA_VERSION`
 ///   stays at 3 for the related reason: `MachineCommand` is not an uplink root, and
 ///   `Configuration`'s shape is unchanged.
-pub const DEBUG_PROTOCOL_VERSION: u8 = 0x9C;
+/// - `0x9D` — the panels' Service menu. [`crate::MachineCommand`] gained `SetServiceAction`,
+///   appended, carrying the new [`crate::ServiceAction`].
+///
+///   Device-inbound only, like `0x9C`. `Status` and `Configuration` are byte-identical to
+///   `0x9C`: the running operation reaches the panels over an in-process watch, not a status
+///   field, so there is no outbound desync risk and `UPLINK_SCHEMA_VERSION` stays at 3. Nothing is
+///   stored, so no settings blob resets.
+pub const DEBUG_PROTOCOL_VERSION: u8 = 0x9D;
 
 /// Maximum number of counters or indicators carried in one sample frame.
 ///

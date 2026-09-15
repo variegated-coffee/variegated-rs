@@ -1,8 +1,9 @@
 use async_trait::async_trait;
 use embassy_sync::blocking_mutex::raw::RawMutex;
 use embassy_sync::mutex::Mutex;
-use embassy_time::Instant;
-use crate::{BrewMechanism, BrewMechanismError, WaterTapMechanism, WaterTapMechanismError, HexadecimalDutyCycleType, WaterLevelType, Pump, ValveMechanism};
+use embassy_time::{Duration, Instant};
+use crate::{BrewMechanism, BrewMechanismError, WaterTapMechanism, WaterTapMechanismError, HexadecimalDutyCycleType, WaterLevelType, Pump, ServiceAction, ServiceMechanism, ServiceMechanismError, ValveMechanism};
+use super::BREW_BOILER_FILL_DUTY;
 use alloc::boxed::Box;
 use defmt::Format;
 use variegated_log::log_info;
@@ -67,6 +68,7 @@ pub struct DualBoilerMechanism<'a> {
     water_dispersal_request: Option<HexadecimalDutyCycleType>,
     fill_request: Option<HexadecimalDutyCycleType>,
     steam_dispersal_request: bool,
+    service_request: Option<ServiceAction>,
 }
 
 impl<'a> DualBoilerMechanism<'a> {
@@ -90,6 +92,7 @@ impl<'a> DualBoilerMechanism<'a> {
             water_dispersal_request: None,
             fill_request: None,
             steam_dispersal_request: false,
+            service_request: None,
         }
     }
 
@@ -185,13 +188,26 @@ impl<'a> DualBoilerMechanism<'a> {
 
     fn arbitrate_all_resources(&mut self) {
         // Comprehensive resource arbitration based on priority:
+        // 0. A service operation (exclusive: everything else waits, steam included)
         // 1. Brewing (highest priority)
         // 2. Water dispersal (medium priority)
         // 3. Filling (lowest priority)
         // 4. Steam (independent, can run with others if configured)
+        //
+        // A service operation outranks brewing because nothing may start one over a brew or a
+        // tap (`DualBoilerServiceMechanism::set_operation` refuses), while the controller keeps
+        // re-sending "not brewing" and "fill off" every tick. Those requests are recorded and
+        // simply not actuated until the operation is released.
 
         let (pump_duty, group_solenoid, water_solenoid, fill_solenoid, steam_solenoid) =
-            if let Some(brew_duty) = self.brew_request {
+            if let Some(operation) = self.service_request {
+                match operation {
+                    ServiceAction::BrewBoilerFill => (BREW_BOILER_FILL_DUTY.into(), true, false, false, false),
+                    ServiceAction::ServiceBoilerFill => (HexadecimalDutyCycleType::FULL, false, false, true, false),
+                    ServiceAction::OpenBrewSolenoid => (HexadecimalDutyCycleType::OFF, true, false, false, false),
+                    ServiceAction::OpenTeaSolenoid => (HexadecimalDutyCycleType::OFF, false, true, false, false),
+                }
+            } else if let Some(brew_duty) = self.brew_request {
                 // Brewing gets pump + group solenoid
                 // BLOCKS fill solenoid (safety - can't fill service boiler while brewing)
                 // BLOCKS water dispersal (resource conflict - one pump, two destinations)
@@ -275,11 +291,78 @@ impl<'a> DualBoilerMechanism<'a> {
         self.steam_dispersal_request = steaming;
         self.arbitrate_all_resources();
     }
+
+    /// Hold the actuators for a service operation, or release them with `None`.
+    ///
+    /// Refuses to start one over a brew or a water tap, which would otherwise be cut off mid-pour
+    /// by the arbitration above. A pending fill is not a reason to refuse: filling is the lowest
+    /// priority already, and resumes when the operation is released.
+    pub fn request_service(&mut self, operation: Option<ServiceAction>) -> Result<(), ServiceMechanismError> {
+        if let Some(operation) = operation {
+            if !self.supports_service(operation) {
+                return Err(ServiceMechanismError::NotFitted);
+            }
+            if self.brew_request.is_some() || self.water_dispersal_request.is_some() {
+                return Err(ServiceMechanismError::Busy);
+            }
+        }
+        self.service_request = operation;
+        self.arbitrate_all_resources();
+        Ok(())
+    }
+
+    pub fn service_operation(&self) -> Option<ServiceAction> {
+        self.service_request
+    }
+
+    pub fn supports_service(&self, operation: ServiceAction) -> bool {
+        match operation {
+            ServiceAction::BrewBoilerFill => self.pump.is_some() && self.group_solenoid.is_some(),
+            ServiceAction::ServiceBoilerFill => self.pump.is_some() && self.fill_solenoid.is_some(),
+            ServiceAction::OpenBrewSolenoid => self.group_solenoid.is_some(),
+            ServiceAction::OpenTeaSolenoid => self.water_dispersal_solenoid.is_some(),
+        }
+    }
+}
+
+/// How long a boiler's level must read at or above its fill threshold before a fill counts as
+/// done.
+const FILL_LEVEL_HOLD: Duration = Duration::from_secs(2);
+
+/// Whether a filling boiler's level has held at or above its threshold for [`FILL_LEVEL_HOLD`].
+///
+/// One rule for "full", shared by the automatic fill below and a service boiler fill started from
+/// the panel, so the two cannot come to disagree about when to stop.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LevelHold {
+    reached_at: Option<Instant>,
+}
+
+impl LevelHold {
+    pub const fn new() -> Self {
+        LevelHold { reached_at: None }
+    }
+
+    /// Record a reading, and answer whether the level has now held long enough.
+    ///
+    /// A reading below the threshold restarts the hold.
+    pub fn observe(&mut self, level: WaterLevelType, threshold: WaterLevelType, now: Instant) -> bool {
+        if level < threshold {
+            self.reached_at = None;
+            return false;
+        }
+        let reached_at = *self.reached_at.get_or_insert(now);
+        now.saturating_duration_since(reached_at) >= FILL_LEVEL_HOLD
+    }
+
+    pub fn reset(&mut self) {
+        self.reached_at = None;
+    }
 }
 
 pub struct DualBoilerFillMechanism<'a, M: RawMutex> {
     mechanism: &'a Mutex<M, DualBoilerMechanism<'a>>,
-    threshold_exceeded_time: Option<Instant>,
+    level_hold: LevelHold,
     is_filling_cycle: bool,
 }
 
@@ -287,7 +370,7 @@ impl<'a, M: RawMutex> DualBoilerFillMechanism<'a, M> {
     pub fn new(mechanism: &'a Mutex<M, DualBoilerMechanism<'a>>) -> Self {
         DualBoilerFillMechanism {
             mechanism,
-            threshold_exceeded_time: None,
+            level_hold: LevelHold::new(),
             is_filling_cycle: false,
         }
     }
@@ -330,7 +413,7 @@ impl<'a, M: RawMutex> DualBoilerFillMechanism<'a, M> {
                 if is_idle && !should_block {
                     // Start/continue filling cycle (tank has water or feature disabled)
                     self.is_filling_cycle = true;
-                    self.threshold_exceeded_time = None;
+                    self.level_hold.reset();
                     self.set_fill_state(true, HexadecimalDutyCycleType::FULL).await;
                 } else {
                     // Can't fill (not idle OR tank empty). Not logged: this runs
@@ -342,32 +425,19 @@ impl<'a, M: RawMutex> DualBoilerFillMechanism<'a, M> {
                     // interlocks there is only one possible cause here, so there is
                     // no "which one tripped" ambiguity for text to resolve.
                     self.is_filling_cycle = false;
-                    self.threshold_exceeded_time = None;
+                    self.level_hold.reset();
                     self.set_fill_state(false, HexadecimalDutyCycleType::OFF).await;
                 }
             } else {
                 // At or above threshold
                 if self.is_filling_cycle {
-                    // We're in an active fill cycle - apply 2-second stability logic
-                    match self.threshold_exceeded_time {
-                        None => {
-                            // Just reached threshold during fill - start timing
-                            self.threshold_exceeded_time = Some(Instant::now());
-                            self.set_fill_state(true, HexadecimalDutyCycleType::FULL).await;
-                        }
-                        Some(exceeded_time) => {
-                            // Already above threshold - check if stable for 2 seconds
-                            let stable_duration = embassy_time::Duration::from_secs(2);
-                            if exceeded_time.elapsed() >= stable_duration {
-                                // Level has been stable above threshold for 2 seconds - stop filling
-                                self.is_filling_cycle = false;
-                                self.threshold_exceeded_time = None;
-                                self.set_fill_state(false, HexadecimalDutyCycleType::OFF).await;
-                            } else {
-                                // Not yet stable for 2 seconds - keep filling
-                                self.set_fill_state(true, HexadecimalDutyCycleType::FULL).await;
-                            }
-                        }
+                    // We're in an active fill cycle - keep filling until the level has held
+                    if self.level_hold.observe(current_level, fill_threshold, Instant::now()) {
+                        self.is_filling_cycle = false;
+                        self.level_hold.reset();
+                        self.set_fill_state(false, HexadecimalDutyCycleType::OFF).await;
+                    } else {
+                        self.set_fill_state(true, HexadecimalDutyCycleType::FULL).await;
                     }
                 } else {
                     // Not in a fill cycle and level is above threshold - do nothing (stay off)
@@ -377,7 +447,7 @@ impl<'a, M: RawMutex> DualBoilerFillMechanism<'a, M> {
         } else {
             // No threshold set - turn off fill and end any fill cycle
             self.is_filling_cycle = false;
-            self.threshold_exceeded_time = None;
+            self.level_hold.reset();
             self.set_fill_state(false, HexadecimalDutyCycleType::OFF).await;
         }
     }
@@ -414,6 +484,34 @@ impl<'a, M: RawMutex + Sync> BrewMechanism for DualBoilerBrewMechanism<'a, M> {
     fn get_three_way_valve_open(&self) -> Option<bool> {
         let mechanism = self.mechanism.try_lock();
         mechanism.ok().and_then(|m| m.get_group_solenoid_state())
+    }
+}
+
+pub struct DualBoilerServiceMechanism<'a, M: RawMutex> {
+    mechanism: &'a Mutex<M, DualBoilerMechanism<'a>>,
+}
+
+impl<'a, M: RawMutex> DualBoilerServiceMechanism<'a, M> {
+    pub fn new(mechanism: &'a Mutex<M, DualBoilerMechanism<'a>>) -> Self {
+        DualBoilerServiceMechanism { mechanism }
+    }
+}
+
+#[async_trait]
+impl<'a, M: RawMutex + Sync> ServiceMechanism for DualBoilerServiceMechanism<'a, M> {
+    async fn set_operation(&mut self, operation: Option<ServiceAction>) -> Result<(), ServiceMechanismError> {
+        let mut mechanism = self.mechanism.lock().await;
+        mechanism.request_service(operation)
+    }
+
+    fn get_operation(&self) -> Option<ServiceAction> {
+        self.mechanism.try_lock().ok().and_then(|m| m.service_operation())
+    }
+
+    fn supports(&self, operation: ServiceAction) -> bool {
+        // `try_lock` like the getters above; the actuator set never changes after construction,
+        // so a contended lock answering "no" can only delay a start by one press.
+        self.mechanism.try_lock().map_or(false, |m| m.supports_service(operation))
     }
 }
 

@@ -37,7 +37,7 @@ use variegated_adc_tools::ConversionParameters;
 use variegated_ads124s08::registers::{IDACMagnitude, IDACMux, Mux, PGAGain, ReferenceInput};
 use variegated_hal::adc::ads124s08::Ads124S08Sensor;
 use variegated_hal::adc::ads124s08::MeasurementType::{RatiometricLowSide, SingleEnded};
-use variegated_hal::machine_mechanism::dual_boiler_mechanism::{DualBoilerBrewMechanism, DualBoilerWaterTapMechanism, DualBoilerMechanism, DualBoilerConfig, DualBoilerFillMechanism};
+use variegated_hal::machine_mechanism::dual_boiler_mechanism::{DualBoilerBrewMechanism, DualBoilerWaterTapMechanism, DualBoilerMechanism, DualBoilerConfig, DualBoilerFillMechanism, DualBoilerServiceMechanism};
 use variegated_timekeeping::TimeKeeper;
 use embassy_rp::bind_interrupts;
 use embassy_rp::multicore::{spawn_core1, Stack};
@@ -1345,6 +1345,13 @@ static SHOT_UPLOAD_CONFIG_WATCH: StaticCell<Watch<SyncSendRawMutex, ShotUploadCo
 /// which builds the controller. A `StaticCell` can only hand its reference to whoever calls
 /// `init`, so it would have forced the sender through `main_task`'s argument list for no gain.
 static IDENTIFY_WATCH: Watch<SyncSendRawMutex, Instant, 2> = Watch::new();
+/// The running service operation, published by the controller for the button task's service
+/// screen. A plain `static` for the reason `IDENTIFY_WATCH` is one.
+static SERVICE_ACTION_WATCH: Watch<
+    SyncSendRawMutex,
+    Option<variegated_controller_types::ServiceAction>,
+    { variegated_controller_lib::command::service::SERVICE_ACTION_WATCH_RECEIVERS },
+> = Watch::new();
 /// Where the button task publishes the menu's position for the displays to draw.
 ///
 /// A `Watch`, mirroring `IDENTIFY_WATCH` above: only the latest position matters, both
@@ -2942,6 +2949,7 @@ async fn main_task(
     let mechanism_mutex = MECHANISM_MUTEX.init(Mutex::new(dual_boiler_mechanism));
     let brew_mechanism = DualBoilerBrewMechanism::new(mechanism_mutex);
     let fill_mechanism = DualBoilerFillMechanism::new(mechanism_mutex);
+    let service_mechanism = DualBoilerServiceMechanism::new(mechanism_mutex);
 
     log_info!("Dual boiler mechanism initialized");
 
@@ -3415,6 +3423,8 @@ async fn main_task(
         sd_card_present,
         shot_log_query_sender,
         Some(IDENTIFY_WATCH.sender()),
+        Some(Box::new(service_mechanism)),
+        Some(SERVICE_ACTION_WATCH.sender()),
         &CLEAR_WIFI_CREDENTIALS_REQUEST,
     )
     .with_checkin(MONITOR.claim(CheckinId::Controller));
