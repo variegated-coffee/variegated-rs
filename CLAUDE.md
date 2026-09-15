@@ -88,6 +88,7 @@ than from a copy here, which will drift.
 
 ### Machine Abstractions
 - **`SingleBoilerMechanism`**: Handles coordination between brewing, steaming, and water dispensing for single-boiler machines
+- **`ServiceMechanism`**: Maintenance operations run by hand while Off (boiler fills, opening a solenoid). The controller names the operation; the mechanism decides the solenoids and pump duty. **A new kind of operation gets a primitive like this**, not a brew or tap request with odd arguments.
 - **Boiler, Group, SteamWand, WaterTap**: Composed abstractions for espresso machine components
 
 ## Build System & Development

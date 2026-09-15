@@ -87,6 +87,15 @@ One consequence of adding a thirteenth row: `Settings` was at exactly the twelve
 Magnus's direction. What that costs is recorded in the test's own doc comment — at 25 nothing
 here is within reach of it, so it no longer forces a table that scrolls to be argued for.
 
+**A `Service` menu has since been added to `Root`**, on both machines, beside `Settings` rather
+than inside it. Like `Free brew` it is not a setting: it is maintenance you do with your hands at
+the machine, such as refilling a drained boiler. §3.3 has the tree and the rules. In brief:
+
+- The operations run only while the machine is **Off**, and the rows read `n/a` otherwise.
+- Leaving a service screen stops its operation. There is no timeout, by decision.
+- `Steam fill` and `Tea valve` are gated on the machine definition, as `Water` is on the tank.
+- The 80% brew fill duty is a mechanism constant, not a setting, by the line quoted above.
+
 The organising question is **not** "what settings does the machine have". It is:
 
 > Is this a **living setting** — something the person using the machine changes across its
@@ -178,6 +187,7 @@ without a trace, which is not a thing you can check by looking at the panel.)
 `MENU_MAX_DEPTH = 4`, and **two** paths now consume all four:
 `Root → Settings → <group> → <editor>`, and
 `Root → Schedules → <schedule> → <time editor>`.
+`Root → Service → <service screen>` uses three.
 `MenuStack::push` refuses silently on a full stack, which reads as a dead button. So Settings
 gets **one** level of grouping, and only for leaves that are actions or toggles; anything
 ending in a numeric editor must sit flat. Raising the constant is cheap if that stops being
@@ -372,6 +382,39 @@ What stays out, and why it is not merely unimplemented: the **recurrence** is se
 switches, and editing it needs a fifth stack level this menu does not have (see §1). **Adding
 and deleting** schedules, and editing their **actions**, stay in the web UI — the panel runs
 and adjusts, it does not author. That is the same split routines already have.
+
+### 3.3 Service — actions that need your hands at the machine
+
+```
+Service
+├── Brew fill          >    screen   group solenoid open, pump 80%; shows the tank
+├── Steam fill         >    screen   fill solenoid, pump full; shows tank and boiler  †
+├── Brew valve         >    screen   group solenoid open, pump off
+└── Tea valve          >    screen   tea solenoid open, pump off                      †
+
+<service screen>
+└── Brew fill        OFF    toggle   3 starts and stops; 4 stops and goes back
+```
+
+† only where the machine definition declares the actuator: a fill mechanism on boiler 1, or a
+water tap with a solenoid valve.
+
+The purpose is maintenance with the heaters off, such as filling a boiler after it has been
+drained, when running the element would risk damaging it.
+
+- **Off only.** The rows read `n/a` and refuse in any other mode. The controller refuses too,
+  and it stops a running operation on the tick the machine leaves Off.
+- **Leaving stops it.** Back, the Silvia's `<-` row, or the menu closing under the screen all
+  send `SetServiceAction(None)` (`MenuMachine::pop` and `close`). Nothing keeps pumping once you
+  are back in the menu.
+- **No timeout.** Brew fill has no level sensor to stop on, so it runs until stopped; that was
+  decided, not missed. Steam fill ends itself once the boiler level holds full for 2 s, the same
+  rule as the automatic fill.
+- **The tank interlock applies to the two that pump.** An empty tank refuses them, and stops
+  one that is running, when `prevent_start_on_empty_tank` is on. Opening a solenoid with the
+  pump off draws nothing, so it is not refused.
+- **What an operation does is the mechanism's**, through `variegated_hal::ServiceMechanism`:
+  which solenoids open and at what duty. The command names the operation, never the actuators.
 
 ---
 
