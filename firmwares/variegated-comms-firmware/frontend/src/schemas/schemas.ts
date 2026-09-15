@@ -307,6 +307,13 @@ export const SensorCapabilitySchema = enumType('SensorCapability', {
   ElectricalConductivity: unitVariant('ElectricalConductivity')
 });
 
+export const ServiceActionSchema = enumType('ServiceAction', {
+  BrewBoilerFill: unitVariant('BrewBoilerFill'),
+  ServiceBoilerFill: unitVariant('ServiceBoilerFill'),
+  OpenBrewSolenoid: unitVariant('OpenBrewSolenoid'),
+  OpenTeaSolenoid: unitVariant('OpenTeaSolenoid')
+});
+
 export const ShotAnnotationKeySchema = enumType('ShotAnnotationKey', {
   DoseWeight: unitVariant('DoseWeight'),
   Beans: unitVariant('Beans'),
@@ -1020,7 +1027,8 @@ export const MachineCommandSchema = enumType('MachineCommand', {
   SetGroupBrewActions: tupleVariant('SetGroupBrewActions', u8(), BrewActionsSchema),
   SetPreventStartOnEmptyTank: newtypeVariant('SetPreventStartOnEmptyTank', bool()),
   SetAllowContinueOnEmptyTank: newtypeVariant('SetAllowContinueOnEmptyTank', bool()),
-  SetTankConfiguration: tupleVariant('SetTankConfiguration', u8(), TankConfigurationSchema)
+  SetTankConfiguration: tupleVariant('SetTankConfiguration', u8(), TankConfigurationSchema),
+  SetServiceAction: newtypeVariant('SetServiceAction', option(ServiceActionSchema))
 });
 
 export const QueryOutcomeSchema = enumType('QueryOutcome', {
@@ -1145,6 +1153,7 @@ export type ScheduleAction = InferType<typeof ScheduleActionSchema>;
 export type ScheduleItem = InferType<typeof ScheduleItemSchema>;
 export type ScheduleTrigger = InferType<typeof ScheduleTriggerSchema>;
 export type SensorCapability = InferType<typeof SensorCapabilitySchema>;
+export type ServiceAction = InferType<typeof ServiceActionSchema>;
 export type ShotAnnotation = InferType<typeof ShotAnnotationSchema>;
 export type ShotAnnotationKey = InferType<typeof ShotAnnotationKeySchema>;
 export type ShotAnnotationValue = InferType<typeof ShotAnnotationValueSchema>;

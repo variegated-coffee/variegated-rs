@@ -658,5 +658,8 @@
         "empty_threshold": 12
       }
     ]
+  },
+  {
+    "SetServiceAction": "OpenTeaSolenoid"
   }
 ]
