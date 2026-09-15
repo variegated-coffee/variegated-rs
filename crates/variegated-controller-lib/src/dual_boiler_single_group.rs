@@ -1407,6 +1407,13 @@ impl<
 
     async fn update_service_boiler_filling(&mut self) {
         if self.configuration.ephemeral.mode != MachineMode::On {
+            // Release the fill rather than only skipping it. A fill running when the machine was
+            // switched off otherwise stayed requested -- nothing else clears `fill_request` --
+            // and the arbitration kept the fill solenoid open and the pump at full, unattended,
+            // with the tank check below no longer running.
+            if let Some(fill_mechanism) = &mut self.fill_mechanism {
+                fill_mechanism.set_fill_state(false, HexadecimalDutyCycleType::OFF).await;
+            }
             return;
         }
 
