@@ -51,7 +51,7 @@ variegated-controller-types = { version = "0.1.0", path = "../../crates/variegat
 variegated-instrumentation = { version = "0.1.0", path = "../../crates/variegated-instrumentation", features = ["instrumentation"] }
 variegated-checkin = { version = "0.1.0", path = "../../crates/variegated-checkin", features = ["defmt"] }
 variegated-debug = { version = "0.1.0", path = "../../crates/variegated-debug", features = ["usb-cdc-rp", "instrumentation", "defmt", "source-application", "rp235xb"] }
-variegated-mcp23017 = { version = "0.1.0", path = "../../crates/variegated-mcp23017", features = ["defmt"] }
+variegated-mcp230xx = { version = "0.1.0", path = "../../crates/variegated-mcp230xx", features = ["defmt"] }
 variegated-tlc59108 = { version = "0.1.0", path = "../../crates/variegated-tlc59108", features = ["defmt"] }
 variegated-nv3007 = { version = "0.1.0", path = "../../crates/variegated-nv3007", features = ["defmt", "graphics", "delta-updates"], optional = true, default-features = false }
 variegated-comms = { version = "0.1.0", path = "../../crates/variegated-comms" }

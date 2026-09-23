@@ -5664,7 +5664,7 @@ dependencies = [
  "variegated-instrumentation",
  "variegated-log",
  "variegated-machine-menu",
- "variegated-mcp23017",
+ "variegated-mcp230xx",
  "variegated-menu",
  "variegated-menu-content",
  "variegated-nv3007",
@@ -5768,7 +5768,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "variegated-mcp23017"
+name = "variegated-mcp230xx"
 version = "0.1.0"
 dependencies = [
  "cortex-m-rt",

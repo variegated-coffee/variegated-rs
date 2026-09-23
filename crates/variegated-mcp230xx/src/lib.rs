@@ -15,7 +15,7 @@
 //!
 //! ## Example
 //! ```no_run
-//! use variegated_mcp23017::{Mcp23017, Mcp23017Config};
+//! use variegated_mcp230xx::{Mcp23017, Mcp23017Config};
 //! use embassy_sync::mutex::Mutex;
 //! use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 //!

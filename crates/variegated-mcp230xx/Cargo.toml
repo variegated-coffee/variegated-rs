@@ -1,5 +1,5 @@
 [package]
-name = "variegated-mcp23017"
+name = "variegated-mcp230xx"
 version = "0.1.0"
 edition = "2021"
 description = "Async driver for the MCP23017 16-bit I2C GPIO expander"

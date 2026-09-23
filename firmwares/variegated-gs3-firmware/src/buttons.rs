@@ -136,7 +136,7 @@ use variegated_controller_types::{
     InputCommand, MachineCommand, MachineMode, RoutineIndex, ScaleSelector,
     SingleGroupControllerGroups, Status,
 };
-use variegated_mcp23017::{Mcp23017, Port, InterruptMode};
+use variegated_mcp230xx::{Mcp23017, Port, InterruptMode};
 use variegated_buttons::{
     ButtonEvent, ButtonEventRecognizer, ButtonSet, PRESS_AND_HOLD_THRESHOLD_MS, SETTLING_DELAY_MS,
 };

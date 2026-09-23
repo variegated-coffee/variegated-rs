@@ -14,7 +14,7 @@ use embedded_hal_async::delay::DelayNs;
 #[cfg(not(feature = "character-display"))]
 use embedded_hal_async::i2c::I2c as AsyncI2c;
 #[cfg(not(feature = "character-display"))]
-use variegated_mcp23017::{Error, Mcp23017, PinDirection};
+use variegated_mcp230xx::{Error, Mcp23017, PinDirection};
 
 /// HD44780 control and data pins on the LCD MCP23017 (I2C address 0x21).
 ///

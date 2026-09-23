@@ -14,18 +14,18 @@
 use embassy_time::{Duration, Timer};
 use embedded_hal_async::delay::DelayNs;
 use embedded_hal_async::i2c::I2c as AsyncI2c;
-use variegated_mcp23017::{Mcp23017, PinDirection};
+use variegated_mcp230xx::{Mcp23017, PinDirection};
 use hd44780_controller::device::{Device, AsyncDevice, RegisterSelectMode, RWMode};
 
 /// Errors that can occur during HD44780 operations
 #[derive(Debug)]
 pub enum HD44780Error<E> {
     /// MCP23017 communication error
-    Mcp23017(variegated_mcp23017::Error<E>),
+    Mcp23017(variegated_mcp230xx::Error<E>),
 }
 
-impl<E> From<variegated_mcp23017::Error<E>> for HD44780Error<E> {
-    fn from(err: variegated_mcp23017::Error<E>) -> Self {
+impl<E> From<variegated_mcp230xx::Error<E>> for HD44780Error<E> {
+    fn from(err: variegated_mcp230xx::Error<E>) -> Self {
         HD44780Error::Mcp23017(err)
     }
 }

@@ -62,7 +62,7 @@ use variegated_controller_types::wifi::StoredWifiCredentials;
 use variegated_fdc1004::{OutputRate, SuccessfulMeasurement, FDC1004};
 use variegated_hal::gpio::gpio_binary_solenoid_valve::GpioBinarySolenoidValve;
 use variegated_hal::gpio::coordinated_dual_heating_element::{CoordinatedDualHeatingElementControl, CoordinatedDualHeatingElementDevice};
-use variegated_mcp23017::{Mcp23017, Mcp23017Config};
+use variegated_mcp230xx::{Mcp23017, Mcp23017Config};
 use w25q32jv::W25q32jv;
 
 #[cfg(feature = "sd-card-storage")]
