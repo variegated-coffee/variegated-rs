@@ -713,13 +713,13 @@ where
                     // Rotary encoder was turned
                 // One mapping for the whole menu, at the top, rather than a `match direction`
                 // inside every screen. That is what takes the RP2350 HAL out of the UI logic
-                // -- `Direction` is `embassy_rp`'s -- and it is also what makes the polarity
-                // uniform: clockwise is "next" everywhere in the menu now, where the old code
-                // had lists going one way and editors the other.
+                // -- `Direction` is `embassy_rp`'s. What this encoder reports as `Clockwise` is
+                // "previous": row up, value down. That is what the per-screen code did before
+                // it, lists and editors alike.
                 if self.menu_open() {
                     let intent = match direction {
-                        Direction::Clockwise => MenuIntent::Next,
-                        Direction::CounterClockwise => MenuIntent::Previous,
+                        Direction::Clockwise => MenuIntent::Previous,
+                        Direction::CounterClockwise => MenuIntent::Next,
                     };
                     self.drive_menu(intent).await;
                     self.ui_status_sender.send(self.status.clone()).await;
