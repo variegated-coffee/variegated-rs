@@ -1,6 +1,43 @@
-//! MCP23017 register definitions and constants
+//! MCP23017 and MCP23008 register definitions and constants
 
-/// MCP23017 register addresses
+/// One register of one port, independent of chip.
+///
+/// Both chips have the same eleven registers per port, with the same bits meaning the same
+/// things; only where they sit differs. The discriminant is the register's index, which is
+/// its MCP23008 address outright and half its MCP23017 address in the `IOCON.BANK = 0`
+/// mapping, where the two ports' copies are interleaved. [`crate::chip::Chip::addr`] turns
+/// this and a [`Port`] into an address.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(feature = "defmt", derive(defmt::Format))]
+pub enum RegisterKind {
+    /// Data direction register (1 = input, 0 = output)
+    IoDir = 0x00,
+    /// Input polarity register (1 = inverted, 0 = same)
+    IPol = 0x01,
+    /// Interrupt-on-change enable register
+    GpIntEn = 0x02,
+    /// Default compare register for interrupt-on-change
+    DefVal = 0x03,
+    /// Interrupt control register (1 = compare to DEFVAL, 0 = compare to previous)
+    IntCon = 0x04,
+    /// Configuration register, shared by both ports; see [`iocon`]
+    IoCon = 0x05,
+    /// Pull-up enable register (1 = enabled, 0 = disabled)
+    GpPu = 0x06,
+    /// Interrupt flag register (read-only)
+    Intf = 0x07,
+    /// Interrupt capture register (read-only)
+    IntCap = 0x08,
+    /// GPIO register
+    Gpio = 0x09,
+    /// Output latch register
+    OLat = 0x0A,
+}
+
+/// The MCP23017's register addresses, as its datasheet lists them.
+///
+/// The driver addresses registers through [`RegisterKind`] instead, so that one code path
+/// serves both chips; this is the map that path is tested against.
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub enum Register {
@@ -70,9 +107,11 @@ pub mod iocon {
     pub const DISSLW: u8 = 1 << 4;
     /// Sequential operation mode bit (1 = sequential disabled, 0 = enabled)
     pub const SEQOP: u8 = 1 << 5;
-    /// Interrupt mirror bit (1 = INT pins are connected, 0 = separate)
+    /// Interrupt mirror bit (1 = INT pins are connected, 0 = separate).
+    /// MCP23017 only; unimplemented on the MCP23008, which has one INT pin.
     pub const MIRROR: u8 = 1 << 6;
-    /// Bank bit (1 = separate banks, 0 = sequential registers)
+    /// Bank bit (1 = separate banks, 0 = sequential registers).
+    /// MCP23017 only; unimplemented on the MCP23008, which has one port.
     pub const BANK: u8 = 1 << 7;
 }
 
@@ -82,58 +121,8 @@ pub mod iocon {
 pub enum Port {
     /// Port A (pins 0-7)
     A,
-    /// Port B (pins 8-15)
+    /// Port B (pins 8-15). MCP23017 only.
     B,
-}
-
-impl Port {
-    /// Get the GPIO register for this port
-    pub const fn gpio_register(&self) -> Register {
-        match self {
-            Port::A => Register::GpioA,
-            Port::B => Register::GpioB,
-        }
-    }
-
-    /// Get the IODIR register for this port
-    pub const fn iodir_register(&self) -> Register {
-        match self {
-            Port::A => Register::IoDirA,
-            Port::B => Register::IoDirB,
-        }
-    }
-
-    /// Get the GPPU register for this port
-    pub const fn gppu_register(&self) -> Register {
-        match self {
-            Port::A => Register::GpPuA,
-            Port::B => Register::GpPuB,
-        }
-    }
-
-    /// Get the GPINTEN register for this port
-    pub const fn gpinten_register(&self) -> Register {
-        match self {
-            Port::A => Register::GpIntEnA,
-            Port::B => Register::GpIntEnB,
-        }
-    }
-
-    /// Get the INTF register for this port
-    pub const fn intf_register(&self) -> Register {
-        match self {
-            Port::A => Register::IntfA,
-            Port::B => Register::IntfB,
-        }
-    }
-
-    /// Get the INTCAP register for this port
-    pub const fn intcap_register(&self) -> Register {
-        match self {
-            Port::A => Register::IntCapA,
-            Port::B => Register::IntCapB,
-        }
-    }
 }
 
 /// Pin configuration for interrupt behavior
@@ -148,5 +137,5 @@ pub enum InterruptMode {
     OnDefault(bool),
 }
 
-/// Default I2C address for MCP23017 (when A0=A1=A2=0)
+/// Default I2C address (when A0=A1=A2=0). The same on both chips.
 pub const DEFAULT_ADDRESS: u8 = 0x20;

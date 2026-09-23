@@ -2,14 +2,13 @@
 name = "variegated-mcp230xx"
 version = "0.1.0"
 edition = "2021"
-description = "Async driver for the MCP23017 16-bit I2C GPIO expander"
+description = "Async driver for the MCP23017 16-bit and MCP23008 8-bit I2C GPIO expanders"
 repository = "https://github.com/variegated-coffee/variegated-rs"
 license = "MIT OR Apache-2.0"
-keywords = ["embedded", "async", "mcp23017", "gpio", "i2c"]
+keywords = ["embedded", "async", "mcp23017", "mcp23008", "gpio"]
 categories = ["embedded", "hardware-support", "no-std"]
 
 [lib]
-test = false
 bench = false
 
 [features]
@@ -30,13 +29,3 @@ package = "embedded-hal-async"
 git = "https://github.com/rust-embedded/embedded-hal"
 branch = "master"
 optional = true
-
-[dev-dependencies]
-embassy-executor = { workspace = true, features = ["platform-cortex-m", "executor-thread", "defmt"] }
-embassy-time = { workspace = true, features = ["defmt"] }
-embassy-rp = { workspace = true, features = ["defmt", "time-driver", "rp235xb"] }
-embassy-embedded-hal = { workspace = true, features = ["defmt"] }
-cortex-m-rt.workspace = true
-defmt.workspace = true
-defmt-rtt.workspace = true
-panic-probe = { workspace = true, features = ["print-defmt"] }

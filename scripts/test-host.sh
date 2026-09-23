@@ -195,6 +195,13 @@ run "variegated-board-cfg-tests" -p variegated-board-cfg-tests "$@"
 # wrong base makes the block watch a pin nobody chose, and nothing says so.
 run "variegated-rp-pio" -p variegated-rp-pio "$@"
 
+# Every register address the MCP23017/MCP23008 driver puts on the bus, against both
+# datasheet maps. No feature flags: `defmt` is opt-in. The two chips share a protocol and
+# differ only in where registers sit, and a register written to the wrong one is ACKed and
+# acted on as something else -- IOCON on an MCP23008's OLAT, say -- so the hardware never
+# reports it. The MCP23017 init sequence is pinned byte for byte because the GS3 runs it.
+run "variegated-mcp230xx" -p variegated-mcp230xx "$@"
+
 # `variegated-cli`, which lives *beside* this repository rather than inside it, and is its
 # own cargo workspace -- so none of the `run` invocations above have ever compiled a line of
 # it, even though it depends on these crates by path through a symlink and tracks them live.

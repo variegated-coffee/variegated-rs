@@ -5771,19 +5771,12 @@ dependencies = [
 name = "variegated-mcp230xx"
 version = "0.1.0"
 dependencies = [
- "cortex-m-rt",
  "defmt 1.1.1",
- "defmt-rtt",
- "embassy-embedded-hal",
- "embassy-executor",
  "embassy-futures",
- "embassy-rp",
  "embassy-sync 0.8.0",
- "embassy-time",
  "embedded-hal 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "embedded-hal-async 1.0.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "embedded-hal-async 1.0.0 (git+https://github.com/rust-embedded/embedded-hal?branch=master)",
- "panic-probe",
 ]
 
 [[package]]
