@@ -30,6 +30,15 @@
 //! `trough_pressure` only ever move one way within a shot, so the comparison is against the
 //! whole excursion so far rather than against one sample interval, and it does not depend
 //! on the sampling rate at all.
+//!
+//! # When the puck never pushes back
+//!
+//! A coarse puck offers so little resistance that flow is still within a few percent of its
+//! peak when coffee reaches the cup -- recorded on the GS3 with 6+ g out before the flow
+//! term let go. So saturation has a second trigger: coffee on the scale. Water in the cup
+//! has been through the puck, whatever the pump curves say. This does not skip a state:
+//! the first drop is a larger weight and is only looked for once saturation has been
+//! entered, so a shot still passes through all three.
 
 use variegated_controller_types::control::group::ShotState;
 use variegated_controller_types::{ECType, FlowRateType, PressureType, WeightType};
@@ -75,6 +84,19 @@ const SATURATION_PRESSURE_RISE_BAR: PressureType = 1.0;
 /// because it is the first thing to raise if that ever turns out to be optimistic.
 const SATURATION_CONFIRMING_SAMPLES: u8 = 1;
 
+/// Output weight that counts as the puck being saturated, in grams.
+///
+/// Below [`FIRST_DROP_WEIGHT_G`], so that on a shot where the scale is what notices the
+/// puck, saturation is still entered before the first drop rather than both being decided
+/// by the same reading.
+const SATURATION_WEIGHT_G: WeightType = 0.5;
+
+/// How close to zero a reading must be to show the scale's tare has taken, in grams.
+///
+/// The tare spans several of the scale's measuring cycles, so the command having been sent
+/// says nothing about the reading. A reading at zero does.
+const TARE_SETTLED_WEIGHT_G: WeightType = 0.3;
+
 /// Output weight that counts as the first drop having landed, in grams.
 const FIRST_DROP_WEIGHT_G: WeightType = 1.0;
 
@@ -113,6 +135,9 @@ pub struct ShotStateTracker {
     /// real measurement rather than at zero -- which nothing could ever fall below.
     trough_pressure: Option<PressureType>,
     confirming_samples: u8,
+    /// Whether the scale has read zero since brewing started, which is what makes its
+    /// readings trustworthy for [`saturation_reached`](Self::saturation_reached).
+    tare_settled: bool,
     last_sample_millis: Option<u64>,
     saturation_entered_millis: Option<u64>,
 }
@@ -177,6 +202,12 @@ impl ShotStateTracker {
                 _ => pressure,
             });
         }
+        if inputs
+            .output_weight
+            .is_some_and(|weight| weight.abs() <= TARE_SETTLED_WEIGHT_G)
+        {
+            self.tare_settled = true;
+        }
 
         if state == ShotState::HeadspaceFill && self.saturation_reached(&inputs) {
             self.state = Some(ShotState::Saturation);
@@ -192,12 +223,25 @@ impl ShotStateTracker {
         None
     }
 
-    /// Flow has fallen away from its peak *and* pressure has climbed off its floor.
+    /// Flow has fallen away from its peak *and* pressure has climbed off its floor -- or
+    /// coffee is already on the scale.
     ///
-    /// Both, not either. Flow alone falls whenever a routine steps the pump down, and
-    /// pressure alone rises whenever it steps the pump up; only the two together are the
-    /// puck taking up the difference.
+    /// Both, not either, for the pump signals. Flow alone falls whenever a routine steps the
+    /// pump down, and pressure alone rises whenever it steps the pump up; only the two
+    /// together are the puck taking up the difference.
+    ///
+    /// The weight trigger is for the puck that never takes up enough of it; see the module
+    /// documentation. It waits for the tare to have settled, for the reason given on
+    /// [`first_drop_reached`](Self::first_drop_reached).
     fn saturation_reached(&mut self, inputs: &ShotStateInputs) -> bool {
+        if self.tare_settled
+            && inputs
+                .output_weight
+                .is_some_and(|weight| weight > SATURATION_WEIGHT_G)
+        {
+            return true;
+        }
+
         let (Some(flow), Some(pressure), Some(trough)) =
             (inputs.input_flow_rate, inputs.pressure, self.trough_pressure)
         else {
@@ -329,6 +373,54 @@ mod tests {
         (9200, 0.36, 8.07, 1.08, 1.45),
     ];
 
+    /// Two coarse "Low contact" shots on the GS3, where coffee reached the cup well before
+    /// flow had fallen to 85% of its peak. The GS3 has no conductivity probe.
+    ///
+    /// Resampled from the recordings on a 379 ms grid starting at 389 ms, and relabelled at
+    /// the tracker's 400 ms cadence so that no sample is dropped by its rate limit -- the
+    /// timestamps are therefore about 5% late, which the tests below do not depend on.
+    const RECORDED_COARSE_A: &[(u64, f32, f32, f32, f32)] = &[
+        (400, 1.08, 6.39, 0.0, 0.0),
+        (800, 2.97, 3.91, 0.0, 0.0),
+        (1200, 5.19, 4.95, 0.0, 0.0),
+        (1600, 6.68, 5.69, 0.0, 0.0),
+        (2000, 7.12, 5.96, 0.0, 0.0),
+        (2400, 7.18, 6.12, 0.0, 0.0),
+        (2800, 7.12, 6.23, 0.0, 0.0),
+        (3200, 7.03, 6.34, 0.0, 0.0),
+        (3600, 7.04, 6.43, 0.0, 0.0),
+        (4000, 7.10, 6.52, 0.0, 0.0),
+        (4400, 6.98, 6.67, 0.2, 0.0),
+        (4800, 6.78, 6.84, 2.7, 0.0),
+        (5200, 6.55, 7.07, 4.7, 0.0),
+        (5600, 6.18, 7.27, 6.4, 0.0),
+        (6000, 5.31, 6.72, 9.2, 0.0),
+        (6400, 3.61, 3.50, 11.3, 0.0),
+    ];
+
+    /// The second, coarser still: 10 g landed before the flow term let go.
+    const RECORDED_COARSE_B: &[(u64, f32, f32, f32, f32)] = &[
+        (400, 1.11, 1.74, 0.0, 0.0),
+        (800, 3.03, 2.71, 0.0, 0.0),
+        (1200, 5.19, 4.51, 0.0, 0.0),
+        (1600, 6.52, 5.35, 0.0, 0.0),
+        (2000, 6.87, 5.75, 0.1, 0.0),
+        (2400, 7.02, 5.99, 0.0, 0.0),
+        (2800, 7.05, 6.11, 0.0, 0.0),
+        (3200, 7.04, 6.20, 0.0, 0.0),
+        (3600, 6.98, 6.28, 0.0, 0.0),
+        (4000, 6.91, 6.33, 0.0, 0.0),
+        (4400, 6.82, 6.42, 0.0, 0.0),
+        (4800, 6.80, 6.55, 0.0, 0.0),
+        (5200, 6.67, 6.83, 2.1, 0.0),
+        (5600, 6.45, 7.14, 4.2, 0.0),
+        (6000, 6.26, 7.30, 6.5, 0.0),
+        (6400, 6.20, 7.54, 8.8, 0.0),
+        (6800, 6.05, 7.72, 10.6, 0.0),
+        (7200, 5.33, 7.81, 13.0, 0.0),
+        (7600, 3.85, 4.87, 15.9, 0.0),
+    ];
+
     /// Both recorded shots reach saturation, and reach it before the first drop.
     ///
     /// This is the regression that motivated the rewrite. The previous predicate compared
@@ -388,6 +480,80 @@ mod tests {
                 "saturation at {at} ms is inside the headspace fill"
             );
         }
+    }
+
+    /// On a coarse puck, coffee on the scale is what saturates the shot -- and every state
+    /// is still passed through, in order.
+    ///
+    /// Replayed without the weight, the flow term alone fires 1.2 s later on the first
+    /// shot and 2.0 s later on the second, with 9 g and 13 g already in the cup.
+    #[test]
+    fn coffee_on_the_scale_saturates_a_coarse_puck() {
+        for (name, samples) in [("A", RECORDED_COARSE_A), ("B", RECORDED_COARSE_B)] {
+            let seen = transitions(samples);
+            let states: Vec<ShotState> = seen.iter().map(|&(_, state)| state).collect();
+            assert_eq!(
+                states,
+                [ShotState::Saturation, ShotState::PostFirstDrop],
+                "coarse {name}"
+            );
+
+            let first_coffee = samples
+                .iter()
+                .find(|s| s.3 > SATURATION_WEIGHT_G)
+                .expect("coffee")
+                .0;
+            assert_eq!(seen[0].0, first_coffee, "coarse {name}: saturation");
+            assert!(seen[1].0 > seen[0].0, "coarse {name}: first drop");
+
+            let mut tracker = ShotStateTracker::new();
+            tracker.start();
+            let mut by_pump_signals = None;
+            for &(t, flow, pressure, _weight, _ec) in samples {
+                if tracker.update(
+                    t,
+                    ShotStateInputs {
+                        input_flow_rate: Some(flow),
+                        pressure: Some(pressure),
+                        output_weight: None,
+                        output_electrical_conductivity: None,
+                    },
+                ) == Some(ShotState::Saturation)
+                {
+                    by_pump_signals = Some(t);
+                }
+            }
+            assert!(
+                by_pump_signals.expect("pump signals saturate") > first_coffee,
+                "coarse {name}: the weight trigger should be the earlier one"
+            );
+        }
+    }
+
+    /// A stale reading that tares away and then climbs goes through all three states, one
+    /// per sample.
+    #[test]
+    fn a_settled_tare_lets_weight_saturate_without_skipping_a_state() {
+        let mut tracker = ShotStateTracker::new();
+        tracker.start();
+        let mut seen = Vec::new();
+        for (t, weight) in [(400u64, 36.0), (800, 0.0), (1200, 1.5), (1600, 1.8)] {
+            if let Some(state) = tracker.update(
+                t,
+                ShotStateInputs {
+                    input_flow_rate: Some(1.0 + t as f32 / 1000.0),
+                    pressure: Some(3.0),
+                    output_weight: Some(weight),
+                    output_electrical_conductivity: None,
+                },
+            ) {
+                seen.push((t, state));
+            }
+        }
+        assert_eq!(
+            seen,
+            [(1200, ShotState::Saturation), (1600, ShotState::PostFirstDrop)]
+        );
     }
 
     /// A shot with no conductivity sensor still reaches the first drop, by weight.
