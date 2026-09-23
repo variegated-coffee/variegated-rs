@@ -92,4 +92,8 @@ run silvia_no_sd_gravity -p variegated-silvia-firmware --no-default-features --f
 run gs3_gravity -p variegated-gs3-firmware --no-default-features \
     --features=rp235xb,tft-display,gear-pump,belka,sd-card-storage,pwm-leds,gravity
 
+# The LP5813 driver's two RP2350 examples, compiled and linked. They are not default members
+# and so this is the only build that sees them; see the note in the root `Cargo.toml` for why.
+run lp5813_examples -p variegated-lp5813-examples
+
 exit $RC

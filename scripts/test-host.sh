@@ -202,6 +202,14 @@ run "variegated-rp-pio" -p variegated-rp-pio "$@"
 # reports it. The MCP23017 init sequence is pinned byte for byte because the GS3 runs it.
 run "variegated-mcp230xx" -p variegated-mcp230xx "$@"
 
+# The LP5813's transfers against the datasheet's own programming examples, byte for byte, plus
+# its page-in-address scheme. No feature flags: `defmt` is opt-in. Register bits 9:8 travel in
+# the I2C address byte, so a wrong page is ACKed and lands in a different register, and a
+# burst over a page boundary does something undocumented -- the hardware reports neither.
+run "variegated-lp5813" -p variegated-lp5813 "$@"
+# Again with the colour-type conversions, which are feature-gated and otherwise never compiled.
+run "variegated-lp5813 (conversions)" -p variegated-lp5813 --features embedded-graphics,rgb "$@"
+
 # `variegated-cli`, which lives *beside* this repository rather than inside it, and is its
 # own cargo workspace -- so none of the `run` invocations above have ever compiled a line of
 # it, even though it depends on these crates by path through a symlink and tracks them live.

@@ -1,0 +1,30 @@
+[package]
+name = "variegated-lp5813"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "Async driver for the TI LP5813 boost 4x3 matrix RGB LED driver with autonomous animation engine"
+repository = "https://github.com/variegated-coffee/variegated-rs"
+license = "MIT OR Apache-2.0"
+keywords = ["embedded", "async", "lp5813", "led", "i2c"]
+categories = ["embedded", "hardware-support", "no-std"]
+
+[lib]
+bench = false
+
+[features]
+default = []
+defmt = ["dep:defmt"]
+# `From` conversions between `Rgb` and embedded-graphics' `Rgb888`.
+embedded-graphics = ["dep:embedded-graphics-core"]
+# `From` conversions between `Rgb` and the `rgb` crate's `RGB8`, which smart-leds uses.
+rgb = ["dep:rgb"]
+
+[dependencies]
+embedded-hal-async.workspace = true
+defmt = { workspace = true, optional = true }
+embedded-graphics-core = { workspace = true, optional = true }
+rgb = { workspace = true, optional = true }
+
+[dev-dependencies]
+embassy-futures.workspace = true

@@ -1,0 +1,46 @@
+[package]
+name = "variegated-lp5813-examples"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+description = "RP2350 examples for variegated-lp5813"
+license = "MIT OR Apache-2.0"
+publish = false
+
+# A package of its own rather than `examples/` inside `variegated-lp5813`. Examples there need
+# `embassy-rp` as a dev-dependency, and a dev-dependency is compiled into the host test binary
+# too -- which is how `variegated-fdc1004` and `variegated-nv3007` ended up with
+# `test = false` and no suite. Here the examples cost the driver's tests nothing.
+[[bin]]
+name = "rgb_colors"
+test = false
+bench = false
+
+[[bin]]
+name = "rgb_animations"
+test = false
+bench = false
+
+[[bin]]
+name = "rgb_cancel_animation"
+test = false
+bench = false
+
+[[bin]]
+name = "rgb_two_chips_in_sync"
+test = false
+bench = false
+
+[dependencies]
+variegated-lp5813 = { path = "../variegated-lp5813", features = ["defmt"] }
+# Only `rgb_two_chips_in_sync` needs these: two chips and a broadcast handle share one bus.
+embassy-embedded-hal.workspace = true
+embassy-sync.workspace = true
+embedded-hal-async.workspace = true
+embassy-executor = { workspace = true, features = ["platform-cortex-m", "executor-thread", "defmt"] }
+embassy-rp = { workspace = true, features = ["defmt", "time-driver", "critical-section-impl", "rp235xb"] }
+embassy-time = { workspace = true, features = ["defmt", "defmt-timestamp-uptime"] }
+cortex-m-rt.workspace = true
+defmt.workspace = true
+defmt-rtt.workspace = true
+panic-probe = { workspace = true, features = ["print-defmt"] }

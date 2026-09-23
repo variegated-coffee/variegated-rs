@@ -30,6 +30,8 @@ members = [
     "crates/variegated-soft-pwm",
     "crates/variegated-instrumentation",
     "crates/variegated-mcp230xx",
+    "crates/variegated-lp5813",
+    "crates/variegated-lp5813-examples",
     "crates/variegated-nv3007",
     "crates/variegated-display-regions",
     "crates/variegated-comms",
@@ -111,6 +113,13 @@ default-members = [
     "crates/variegated-soft-pwm",
     "crates/variegated-instrumentation",
     "crates/variegated-mcp230xx",
+    "crates/variegated-lp5813",
+    # `variegated-lp5813-examples` is deliberately not here. Its two binaries link fine on
+    # their own, but a bare build unifies features across every default member, and some
+    # member turns on `defmt/alloc` -- after which any binary without a `#[global_allocator]`
+    # fails with "no global memory allocator found". The firmwares carry one; examples that
+    # needed one only under this workspace would teach the wrong thing. They are built on
+    # their own by `scripts/build-firmware.sh` instead.
     "crates/variegated-nv3007",
     "crates/variegated-display-regions",
     "crates/variegated-comms",
@@ -214,6 +223,10 @@ display-interface-spi = "0.5"
 # draws the menu: two copies of this at different versions would put two font renderers in
 # one binary, and the panel's type scale would stop matching the menu's.
 u8g2-fonts = "0.8.0"
+# The colour type smart-leds re-exports as `RGB8`. Only `variegated-lp5813` names it, for an
+# opt-in `From` impl; 0.8.53 is what `smart-leds-trait` already pulls in, so this adds no crate
+# to the graph.
+rgb = { version = "0.8.53", default-features = false }
 
 # Serialization / storage
 crc = "3.4.0"
