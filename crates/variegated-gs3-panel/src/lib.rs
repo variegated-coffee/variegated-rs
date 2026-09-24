@@ -24,6 +24,12 @@
 //!
 //! [`PanelView`], which is entirely resolved values -- see [`view`] for the split between
 //! what the caller formats and what this crate does.
+//!
+//! # The button lights
+//!
+//! On a panel with RGB LEDs behind its buttons, [`lights`] decides what each one shows. It is
+//! the same kind of thing as the screen -- resolved values in, a decision out, no hardware --
+//! and so it lives here for the same reason.
 
 #![no_std]
 #![warn(missing_docs)]
@@ -37,6 +43,7 @@ mod draw;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 pub mod geometry;
+pub mod lights;
 pub mod marks;
 pub mod overlays;
 pub mod palette;

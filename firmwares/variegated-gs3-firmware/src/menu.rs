@@ -81,9 +81,22 @@ pub fn routine_runnable(
     definition: Option<&variegated_controller_types::MachineDefinition>,
     peripherals: &variegated_controller_types::PeripheralStatus,
 ) -> bool {
+    prerequisites_runnable(&routine.prerequisites, definition, peripherals)
+}
+
+/// [`routine_runnable`] for a routine of which only the prerequisites are kept.
+///
+/// The EyeSPI HMI board's function-button lights ask this of the four function slots on every
+/// status update, and holding four whole routines on the button task to ask it would cost
+/// their steps and parameters for the sake of a short list.
+pub fn prerequisites_runnable(
+    prerequisites: &[variegated_controller_lib::routine::RoutinePrerequisite],
+    definition: Option<&variegated_controller_types::MachineDefinition>,
+    peripherals: &variegated_controller_types::PeripheralStatus,
+) -> bool {
     let Some(definition) = definition else { return true };
     variegated_controller_lib::routine_prerequisites::prerequisites_satisfied(
-        &routine.prerequisites,
+        prerequisites,
         definition,
         peripherals,
     )

@@ -81,6 +81,11 @@ dma_rx = "embassy_rp::peripherals::DMA_CH7"
 [button_mux_peripherals]
 pin_interrupt = "embassy_rp::peripherals::PIN_20"
 
+# EYESPI_INT: the EyeSPI HMI board's button MCP23008 interrupt. Read only with `eyespi-hmi`,
+# which takes it instead of `button_mux_peripherals`.
+[eyespi_hmi_peripherals]
+pin_interrupt = "embassy_rp::peripherals::PIN_21"
+
 [settings_flash_peripherals]
 pin_cs = "embassy_rp::peripherals::PIN_27"
 

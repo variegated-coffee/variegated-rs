@@ -19,6 +19,51 @@ const POST_BREW_DISPLAY_DURATION_MS: u64 = 3000;
 /// How long the dose popup stays up.
 const DOSE_POPUP_DURATION_MS: u64 = 5000;
 
+/// Whether the machine can be pulled on.
+///
+/// Both boilers, not just the brew one: a steam boiler still climbing means no steam, and a
+/// panel that said READY would be answering a narrower question than the word does.
+///
+/// Here rather than beside the TFT's view model, where it started, because the EyeSPI HMI
+/// board's button lights ask the same question -- and a screen saying READY over a yellow
+/// "heating" light would be two answers to it.
+#[cfg(any(feature = "tft-display", feature = "eyespi-hmi"))]
+pub fn readiness(status: &Status) -> variegated_gs3_panel::view::Readiness {
+    use variegated_controller_types::{BoilerControlMode, DualBoilerSingleGroupControllerBoilers};
+    use variegated_gs3_panel::view::Readiness;
+
+    /// How far below its setpoint a boiler is still heating rather than ready.
+    ///
+    /// Two degrees, and asymmetric: a boiler above its setpoint is overshooting, which is
+    /// what a PID does on the way to settling, and is not a reason to withhold the word.
+    const HEATING_BAND_C: f32 = 2.0;
+
+    let boilers = [
+        DualBoilerSingleGroupControllerBoilers::BrewBoiler,
+        DualBoilerSingleGroupControllerBoilers::SteamBoiler,
+    ];
+    let mut heating = false;
+    for boiler in boilers.into_iter().filter_map(|b| status.get_boiler_status(b.as_index())) {
+        if !matches!(boiler.control_state.mode, BoilerControlMode::Temperature) {
+            continue;
+        }
+        let Some(temperature) = boiler.temperature else {
+            continue;
+        };
+        if temperature < boiler.control_state.values.target_temperature - HEATING_BAND_C {
+            heating = true;
+        }
+    }
+
+    if heating {
+        // No estimate: nothing in the firmware models a boiler's approach, and a number
+        // invented here would be read as one that had been measured.
+        Readiness::Heating { eta_seconds: None }
+    } else {
+        Readiness::Ready
+    }
+}
+
 /// Display mode enum representing the current state of the machine UI
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayMode {

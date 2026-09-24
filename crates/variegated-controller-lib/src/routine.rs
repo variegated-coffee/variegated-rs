@@ -802,20 +802,27 @@ impl<StateT, ConfigurationT> RoutineExecutionContext<StateT, ConfigurationT> {
 #[cfg(feature = "hardware")]
 pub static ROUTINES_CHANGED: Signal<variegated_hal::SyncSendRawMutex, ()> = Signal::new();
 
-/// Raise [`ROUTINES_CHANGED`].
+/// Counts changes to the routine list, raised alongside [`ROUTINES_CHANGED`].
 ///
-/// With `hardware` off this is a no-op, so the call sites in the repositories below need no
-/// `#[cfg]` of their own -- the same shape, and for the same reason, as
+/// For a reader that is not `esp_transceiver_main`. A `Signal` wakes one waiter and the
+/// transceiver already is that waiter, so a second one would take wake-ups from it and the
+/// browser would miss changes. A reader of this compares it against the value it last saw
+/// instead, whenever it next looks -- the GS3's button task does, to keep the function
+/// buttons' lights in step with the routines behind them.
+pub static ROUTINES_GENERATION: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+/// Raise [`ROUTINES_CHANGED`] and bump [`ROUTINES_GENERATION`].
+///
+/// With `hardware` off only the counter moves, so the call sites in the repositories below
+/// need no `#[cfg]` of their own -- the same shape, and for the same reason, as
 /// `variegated_log::emit_event`. `SyncSendRawMutex` comes from `variegated-hal`, which is
 /// optional behind `hardware` and resolves to `CriticalSectionRawMutex` off-target, where a
 /// host test build has no critical-section implementation to link against.
-#[cfg(feature = "hardware")]
 pub fn notify_routines_changed() {
+    ROUTINES_GENERATION.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    #[cfg(feature = "hardware")]
     ROUTINES_CHANGED.signal(());
 }
-
-#[cfg(not(feature = "hardware"))]
-pub fn notify_routines_changed() {}
 
 // `async fn` in a public trait, deliberately. The lint's objection is that a caller
 // cannot write `T::get_routine(): Send` and so cannot spawn the future on a work-stealing

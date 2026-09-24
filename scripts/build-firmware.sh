@@ -91,6 +91,12 @@ run silvia_no_sd_gravity -p variegated-silvia-firmware --no-default-features --f
 # are now covered.
 run gs3_gravity -p variegated-gs3-firmware --no-default-features \
     --features=rp235xb,tft-display,gear-pump,belka,sd-card-storage,pwm-leds,gravity
+# The GS3 with the EyeSPI HMI board: buttons from its MCP23008, lights from its two LP5813s,
+# and the carrier's own panel parts left alone. Refuses `pwm-leds`, which is in the default
+# set, so this spells the rest of the set out by hand like `gs3_gravity` above. The only build
+# that compiles `hmi_leds.rs` and every `eyespi-hmi` arm in `buttons.rs` and `main.rs`.
+run gs3_eyespi_hmi -p variegated-gs3-firmware --no-default-features \
+    --features=rp235xb,tft-display,gear-pump,belka,bluetooth-group-1-scale,sd-card-storage,eyespi-hmi
 
 # The LP5813 driver's two RP2350 examples, compiled and linked. They are not default members
 # and so this is the only build that sees them; see the note in the root `Cargo.toml` for why.
