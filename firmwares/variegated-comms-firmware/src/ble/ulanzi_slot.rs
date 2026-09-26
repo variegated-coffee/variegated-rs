@@ -35,7 +35,7 @@
 //! nothing -- not a dial that does something random. The fix would then be a local patch to
 //! trouble-host exposing either the UUID or a constructible `ServiceHandle`.
 
-use embassy_futures::select::{select, select3, Either, Either3};
+use embassy_futures::select::{select, Either};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Sender;
 use embassy_time::{Duration, Timer};
@@ -44,6 +44,7 @@ use variegated_controller_types::bluetooth::{
     BluetoothBond, BluetoothSecurityLevel, MAX_BLUETOOTH_PERIPHERALS,
 };
 use variegated_controller_types::{InputCommand, PeripheralId};
+use variegated_trouble_connection_manager::{DeviceHandle, PairingOutcome};
 use variegated_ulanzi_codec::{command_for, decode_consumer_report};
 
 use variegated_log::{log_info, log_warn};
@@ -132,7 +133,7 @@ pub async fn ulanzi_input_loop(
         };
 
         if REQUIRE_ENCRYPTION
-            && !ensure_encrypted(&connection, stack, address, &bond_sender).await
+            && !ensure_encrypted(&connection, &device, stack, address, &bond_sender).await
         {
             // Not retried in a tight loop: a device refusing to pair will refuse again, and
             // this slot has a radio to share.
@@ -165,7 +166,7 @@ pub async fn ulanzi_input_loop(
         // is raced against the session rather than spawned.
         select(
             client.task(),
-            run_session(&client, &connection, stack, peripheral_id, slot, input_sender),
+            run_session(&client, &connection, peripheral_id, slot, input_sender),
         )
         .await;
 
@@ -182,6 +183,9 @@ pub async fn ulanzi_input_loop(
 /// Returns whether the link is encrypted and therefore worth reading reports from.
 async fn ensure_encrypted(
     connection: &Connection<'_, SlotPool>,
+    // Where the pairing result comes from. Not `connection.next()`: the connection manager
+    // is the one reader of every link's events, and reading them here would race it.
+    device: &DeviceHandle<'static, super::SlotController, SlotPool>,
     // Both only to tell a bonded reconnect from a bondless pairing; see the `None` arm.
     stack: &'static SlotStack,
     address: BdAddr,
@@ -209,27 +213,12 @@ async fn ensure_encrypted(
         return false;
     }
 
-    let outcome = select(
-        async {
-            loop {
-                match connection.next().await {
-                    ConnectionEvent::PairingComplete { security_level, bond } => {
-                        return Some((security_level, bond))
-                    }
-                    ConnectionEvent::PairingFailed(_) => return None,
-                    ConnectionEvent::Disconnected { .. } => return None,
-                    // The dial has neither a keypad nor a display, so it pairs Just Works
-                    // and none of the pass-key events should arrive. If one does, there is
-                    // no way to satisfy it from a machine with no keyboard either.
-                    _ => continue,
-                }
-            }
-        },
-        Timer::after(PAIRING_TIMEOUT),
-    )
-    .await;
+    // The dial has neither a keypad nor a display, so it pairs Just Works and none of the
+    // pass-key events should arrive. The manager ignores them if one does; there is no way
+    // to satisfy one from a machine with no keyboard either.
+    let outcome = select(device.pairing_outcome(), Timer::after(PAIRING_TIMEOUT)).await;
 
-    let Either::First(Some((security_level, bond))) = outcome else {
+    let Either::First(Some(PairingOutcome::Complete { security_level, bond })) = outcome else {
         return false;
     };
 
@@ -315,9 +304,6 @@ fn to_stored_bond(bond: &BondInformation, security_level: SecurityLevel) -> Blue
 async fn run_session(
     client: &GattClient<'_, super::SlotController, SlotPool, 10>,
     connection: &Connection<'_, SlotPool>,
-    // Needed only to answer a connection-parameter request, which has to go back through the
-    // host rather than through the connection alone.
-    stack: &'static SlotStack,
     peripheral_id: PeripheralId,
     slot: usize,
     input_sender: Sender<
@@ -395,27 +381,19 @@ async fn run_session(
     };
 
     loop {
-        // Three things to wait on: a report, the clock, and the connection's own events.
+        // Two things to wait on: a report, and the clock.
         //
         // The tick is only the liveness poll. It used to be load-bearing for input as well,
         // back when a rotation sampler ended a turn on a silence; nothing waits on a clock
         // to be heard now.
         //
-        // The connection events are not optional either, which was not obvious: trouble
-        // *requires* a `RequestConnectionParams` to be accepted or rejected, and logs
-        // `ConnParamRequest dropped without being accepted/rejected` if the event is
-        // discarded. Nothing here polled `connection.next()` after pairing, so the dial's
-        // requests went unanswered every couple of seconds. Answering them also lets the
-        // device have the connection interval it asked for, which on a hand-operated dial is
-        // the difference between responsive and laggy.
-        match select3(
-            reports.next(),
-            Timer::after(LIVENESS_TICK),
-            connection.next(),
-        )
-        .await
-        {
-            Either3::First(notification) => {
+        // The connection's own events used to be a third arm here, because the dial's
+        // connection parameter requests have to be answered or it drops the link. That is
+        // now the connection manager's job for every peripheral -- see
+        // `BleConnectionManager::run_link_events` -- and reading them here as well would
+        // race it for them.
+        match select(reports.next(), Timer::after(LIVENESS_TICK)).await {
+            Either::First(notification) => {
                 let bytes: &[u8] = notification.as_ref();
 
                 // Not logged, either branch. A HID device notifies at whatever rate the hand
@@ -436,23 +414,11 @@ async fn run_session(
                     }
                 }
             }
-            Either3::Second(_) => {
+            Either::Second(_) => {
                 if !connection.is_connected() {
                     return;
                 }
             }
-            Either3::Third(event) => match event {
-                // Accepted with the peer's own parameters, which is what `None` means here.
-                // The dial asked; it knows better than this firmware does what interval suits
-                // its battery and its haptics.
-                ConnectionEvent::RequestConnectionParams(request) => {
-                    if request.accept(None, stack).await.is_err() {
-                        log_warn!("Ulanzi slot {}: could not accept connection params", slot);
-                    }
-                }
-                ConnectionEvent::Disconnected { .. } => return,
-                _ => {}
-            },
         }
     }
 }

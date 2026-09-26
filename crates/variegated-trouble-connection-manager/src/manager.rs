@@ -7,13 +7,13 @@ use trouble_host::PacketPool;
 use bt_hci::controller::ControllerCmdSync;
 use bt_hci::cmd::le::{LeSetScanParams, LeSetScanEnable};
 
-use embassy_futures::select::{select3, select4, Either3, Either4};
+use embassy_futures::select::{select, select4, select_array, Either, Either4};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::signal::Signal;
 use embassy_sync::watch::Watch;
 
 use crate::handle::ManagerHandle;
-use crate::types::ConnectionState;
+use crate::types::{ConnectionState, PairingOutcome};
 
 /// A request to stop maintaining connections for a moment and look for new devices.
 #[derive(Clone, Copy)]
@@ -207,12 +207,17 @@ const SCAN_START_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 /// Overflow here is logged for the same reason.
 const MAX_ACCEPT_LIST_ENTRIES: usize = 12;
 
-/// How often the loop looks up from a pending connect to notice a dropped link.
+/// How often the loop looks up to notice a dropped link -- both from a pending connect and
+/// while parked with every wanted device connected.
 ///
 /// This is *not* a retry interval and nothing is re-issued when it fires -- the outstanding
 /// connect survives the tick untouched unless the set of wanted devices actually changed.
 /// It exists only because a disconnect is discovered by polling `Connection::is_connected`
 /// rather than by an event, so something has to look.
+///
+/// The parked case is the one that was missing. With every device connected the loop used
+/// to wait on signals alone, so a link that dropped was never swept, never re-listed and
+/// never reconnected, and `connection_changed` never fired for the slot waiting on it.
 ///
 /// Keep it short: this is the delay between a peripheral dropping and the loop starting to
 /// listen for it again, and it is now one of the few remaining fixed costs on the reconnect
@@ -241,6 +246,20 @@ const CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 /// a slot that quietly went back to polling would be invisible.
 pub(crate) const CONNECTION_WATCHERS: usize = 8;
 
+/// The next event on one link, or never, for a slot of [`BleConnectionManager::run_link_events`]'s
+/// fixed-size array that has no link in it.
+///
+/// Every element of a `select_array` must be the same future type, which is what this
+/// buys: an empty slot and a live one are the same `async fn`.
+async fn next_link_event<P: PacketPool>(
+    link: Option<&(BdAddr, Connection<'_, P>)>,
+) -> ConnectionEvent {
+    match link {
+        Some((_, conn)) => conn.next().await,
+        None => core::future::pending().await,
+    }
+}
+
 /// State for a single managed device
 pub(crate) struct DeviceState<'a, P: PacketPool> {
     address: BdAddr,
@@ -253,6 +272,11 @@ pub(crate) struct DeviceState<'a, P: PacketPool> {
     /// attempt re-issued on another slot's behalf does not reset it. Cleared when the link
     /// is established, which is also when it is reported.
     wanted_since: Option<embassy_time::Instant>,
+    /// What pairing on the current link came to, until a driver takes it.
+    ///
+    /// Written by [`BleConnectionManager::run_link_events`], cleared whenever the link is
+    /// stored or dropped. See [`PairingOutcome`] for why this is state and not a message.
+    pairing: Option<PairingOutcome>,
 }
 
 /// Shared state accessed by handles (no Central here!)
@@ -281,6 +305,7 @@ impl<'a, P: PacketPool> BleConnectionManagerShared<'a, P> {
                 connection: None,
                 state: ConnectionState::Disconnected,
                 wanted_since: None,
+                pairing: None,
             };
             // Capacity is a const generic on a heapless map, so this is the one failure
             // the caller cannot see coming and cannot recover from. It used to be
@@ -342,11 +367,20 @@ impl<'a, P: PacketPool> BleConnectionManagerShared<'a, P> {
     }
 
     /// Get connection state for a device
+    ///
+    /// Asks the stored link rather than trusting `state` alone. `state` only changes when
+    /// [`Self::sweep_disconnected`] runs, so between a drop and the next sweep it still
+    /// reads `Connected` -- and a slot task that believes that hands the dead link to a
+    /// fresh GATT client, whose task returns at once, and loops back to ask again without
+    /// ever yielding. That spin starved the executor and crashed the comms MCU.
     pub(crate) fn get_connection_state(&self, address: BdAddr) -> ConnectionState {
-        self.devices
-            .get(&address)
-            .map(|state| state.state)
-            .unwrap_or(ConnectionState::Disconnected)
+        match self.devices.get(&address) {
+            Some(state) => match &state.connection {
+                Some(conn) if !conn.is_connected() => ConnectionState::Disconnected,
+                _ => state.state,
+            },
+            None => ConnectionState::Disconnected,
+        }
     }
 
     /// Get a reference to the connection for a device
@@ -387,10 +421,39 @@ impl<'a, P: PacketPool> BleConnectionManagerShared<'a, P> {
                 defmt::info!("Device {} disconnected, cleaning up", state.address);
                 state.connection = None;
                 state.state = ConnectionState::Disconnected;
+                state.pairing = None;
                 changed = true;
             }
         }
         changed
+    }
+
+    /// Every stored link that is still up, with the device it belongs to.
+    ///
+    /// Clones, which are refcounts, so [`BleConnectionManager::run_link_events`] can await
+    /// on them without holding this table borrowed. Filtered on `is_connected` so a link
+    /// that is down but not yet swept is never awaited: whatever it would yield, reading it
+    /// again and again is the kind of loop that never yields to the executor.
+    pub(crate) fn live_links(&self) -> Vec<(BdAddr, Connection<'a, P>), 8> {
+        let mut links = Vec::new();
+        for (address, state) in self.devices.iter() {
+            if let Some(conn) = state.connection.as_ref().filter(|conn| conn.is_connected()) {
+                let _ = links.push((*address, conn.clone()));
+            }
+        }
+        links
+    }
+
+    /// Record how pairing on `address`'s current link ended.
+    pub(crate) fn set_pairing(&mut self, address: BdAddr, outcome: PairingOutcome) {
+        if let Some(state) = self.devices.get_mut(&address) {
+            state.pairing = Some(outcome);
+        }
+    }
+
+    /// Take the pairing outcome for `address`, if there is one.
+    pub(crate) fn take_pairing(&mut self, address: BdAddr) -> Option<PairingOutcome> {
+        self.devices.get_mut(&address)?.pairing.take()
     }
 
     /// Mark every address in `addrs` as being waited for.
@@ -436,6 +499,7 @@ impl<'a, P: PacketPool> BleConnectionManagerShared<'a, P> {
                 defmt::info!("Successfully connected to device {}", peer);
                 state.connection = Some(connection);
                 state.state = ConnectionState::Connected;
+                state.pairing = None;
                 let waited = state
                     .wanted_since
                     .take()
@@ -498,6 +562,11 @@ pub struct BleConnectionManager<'a, C: Controller, P: PacketPool> {
     /// connect latency this rewrite was about and would otherwise have been a visible
     /// fraction of what remains.
     connection_changed: Watch<CriticalSectionRawMutex, (), CONNECTION_WATCHERS>,
+    /// Raised when a new link is stored, so [`Self::run_link_events`] starts reading it.
+    ///
+    /// Its one waiter is that loop, which otherwise sits on the events of the links it
+    /// already has and would not see a new one until one of those spoke.
+    links_changed: Signal<CriticalSectionRawMutex, ()>,
 }
 
 impl<'a, C: Controller, P: PacketPool> BleConnectionManager<'a, C, P> {
@@ -512,6 +581,87 @@ impl<'a, C: Controller, P: PacketPool> BleConnectionManager<'a, C, P> {
             idle_granted: Signal::new(),
             idle_release: Signal::new(),
             connection_changed: Watch::new(),
+            links_changed: Signal::new(),
+        }
+    }
+
+    /// Read every link's own events, for as long as the firmware runs.
+    ///
+    /// # Why the manager, and why exactly one reader
+    ///
+    /// A link's events come out of one queue, `Connection::next`, and a read consumes what
+    /// it reads -- so two readers of one link split its events between them. That rules out
+    /// each driver answering what it cares about alongside some generic handler, and it is
+    /// why this loop is the *only* reader of every link: what a driver needs from the
+    /// stream, it gets from the manager's state instead (see [`PairingOutcome`]).
+    ///
+    /// It lives here rather than in each driver because the events are properties of the
+    /// link, not of a protocol. The one that forced the issue is the connection parameter
+    /// request. trouble requires every one to be accepted or rejected, and a peripheral
+    /// whose request goes unanswered gives up on it and drops the link with `Unacceptable
+    /// Connection Parameters`. The scales never read the stream, so a BooKoo dropped its
+    /// link minutes into every session; the Ulanzi dial had learned the same lesson in its
+    /// own loop, and the Belka Portal had not learned it at all. One reader here means no
+    /// driver can forget it.
+    ///
+    /// # What it does with each event
+    ///
+    /// * A **parameter request** is accepted with the peripheral's own values -- it knows its
+    ///   radio and its battery better than this firmware does.
+    /// * A **pairing** result is stored for the driver that asked; see [`PairingOutcome`].
+    /// * A **disconnect** is swept at once and the connect loop told, so the device goes
+    ///   straight back into the accept list rather than waiting for a housekeeping tick.
+    ///   The tick stays, as the failsafe for a disconnect this loop somehow never hears.
+    ///
+    /// `stack` is here, not on the manager, because accepting a parameter request goes
+    /// through the host rather than through the link alone.
+    pub async fn run_link_events(&self, stack: &Stack<'a, C, P>) -> ! {
+        loop {
+            // Rebuilt every pass. It is at most eight refcount bumps, and it means a link
+            // that went down is gone from the next await without any bookkeeping here.
+            let links = self.shared.borrow().live_links();
+            let pending: [_; 8] = core::array::from_fn(|i| next_link_event(links.get(i)));
+
+            match select(self.links_changed.wait(), select_array(pending)).await {
+                Either::First(()) => {}
+                Either::Second((event, index)) => {
+                    let address = links[index].0;
+                    match event {
+                        ConnectionEvent::RequestConnectionParams(request) => {
+                            match request.accept(None, stack).await {
+                                Ok(()) => defmt::info!(
+                                    "[ble] accepted connection parameters requested by {}",
+                                    address
+                                ),
+                                Err(_) => defmt::warn!(
+                                    "[ble] could not accept connection parameters requested by {}",
+                                    address
+                                ),
+                            }
+                        }
+                        ConnectionEvent::PairingComplete { security_level, bond } => {
+                            self.shared.borrow_mut().set_pairing(
+                                address,
+                                PairingOutcome::Complete { security_level, bond },
+                            );
+                            self.connection_changed.sender().send(());
+                        }
+                        ConnectionEvent::PairingFailed(_) => {
+                            self.shared
+                                .borrow_mut()
+                                .set_pairing(address, PairingOutcome::Failed);
+                            self.connection_changed.sender().send(());
+                        }
+                        ConnectionEvent::Disconnected { .. } => {
+                            if self.shared.borrow_mut().sweep_disconnected() {
+                                self.connection_changed.sender().send(());
+                                self.wanted_changed.signal(());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
     }
 
@@ -641,20 +791,25 @@ impl<'a, C: Controller, P: PacketPool> BleConnectionManager<'a, C, P> {
                 // wait: without it, a bond install arriving while every peripheral was
                 // connected would wait for a device to disconnect before being served,
                 // which on a healthy machine is never.
+                //
+                // The timer is what notices a connected device dropping; see
+                // `HOUSEKEEPING_INTERVAL`. Its arm does nothing because the sweep at the top
+                // of the loop is the one place that does it.
                 self.shared.borrow_mut().clear_connecting();
-                match select3(
+                match select4(
                     self.wanted_changed.wait(),
                     self.scan_request.wait(),
                     self.idle_request.wait(),
+                    Timer::after(HOUSEKEEPING_INTERVAL),
                 )
                 .await
                 {
-                    Either3::First(()) => {}
+                    Either4::First(()) | Either4::Fourth(()) => {}
                     // Re-signalled rather than serviced here, so that the top of the loop
                     // stays the only place a scan is started -- and likewise the only place
                     // an idle window is opened.
-                    Either3::Second(request) => self.scan_request.signal(request),
-                    Either3::Third(()) => self.idle_request.signal(()),
+                    Either4::Second(request) => self.scan_request.signal(request),
+                    Either4::Third(()) => self.idle_request.signal(()),
                 }
                 continue;
             }
@@ -742,6 +897,7 @@ impl<'a, C: Controller, P: PacketPool> BleConnectionManager<'a, C, P> {
                             // Wakes the slot task for whichever device this was, which is
                             // otherwise waiting with no reason to look.
                             self.connection_changed.sender().send(());
+                            self.links_changed.signal(());
                         }
                         break;
                     }

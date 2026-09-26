@@ -11,7 +11,7 @@ mod types;
 
 pub use handle::{DeviceHandle, ManagerHandle};
 pub use manager::{BleConnectionManager, BleConnectionManagerShared, ScanRequest, ScanSink};
-pub use types::{ConnectionState, DeviceEvent};
+pub use types::{ConnectionState, DeviceEvent, PairingOutcome};
 
 /// Re-export trouble-host types for convenience
 pub use trouble_host::prelude::{BdAddr, Central, Connection, Controller, Stack};

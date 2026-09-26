@@ -7,7 +7,7 @@ use trouble_host::prelude::*;
 use trouble_host::PacketPool;
 
 use crate::manager::{BleConnectionManagerShared, CONNECTION_WATCHERS};
-use crate::types::ConnectionState;
+use crate::types::{ConnectionState, PairingOutcome};
 
 /// The watch a [`DeviceHandle`] waits on. See `BleConnectionManager::connection_changed`.
 type ConnectionWatch = Watch<CriticalSectionRawMutex, (), CONNECTION_WATCHERS>;
@@ -150,6 +150,34 @@ impl<'a, C: Controller, P: PacketPool> DeviceHandle<'a, C, P> {
         loop {
             if self.is_connected().await {
                 return;
+            }
+            receiver.changed().await;
+        }
+    }
+
+    /// Wait for pairing on the current link to finish; `None` if the link drops first.
+    ///
+    /// The only route to a pairing result. The manager is the one reader of every link's
+    /// events -- see `BleConnectionManager::run_link_events` -- so a driver that read
+    /// `Connection::next` itself would be racing it for them.
+    ///
+    /// Returns at once if the outcome is already in, which after a bonded reconnect it
+    /// often is: the peer re-encrypts on connect. Level-checked on every wake, like
+    /// [`Self::wait_until_connected`], and for the same reason.
+    pub async fn pairing_outcome(&self) -> Option<PairingOutcome> {
+        let mut receiver = self
+            .connection_changed
+            .receiver()
+            .expect("the connection watch is sized for every slot");
+        loop {
+            {
+                let mut shared = self.shared.borrow_mut();
+                if let Some(outcome) = shared.take_pairing(self.address) {
+                    return Some(outcome);
+                }
+                if shared.get_connection_state(self.address) != ConnectionState::Connected {
+                    return None;
+                }
             }
             receiver.changed().await;
         }

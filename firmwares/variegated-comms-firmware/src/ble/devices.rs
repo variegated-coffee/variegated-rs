@@ -58,18 +58,19 @@ static SLOT_ASSIGNMENTS: Watch<
 pub async fn ble_devices_task(
     manager: &'static BleConnectionManager<'static, ExternalController<BleConnector<'static>, 20>, DefaultPacketPool>,
     scanner: &'static ScanPrinter,
-    // Needed only to install stored bonds; the connection manager owns everything else.
+    // For installing stored bonds, and for answering each link's connection parameter
+    // requests, both of which go through the host; the connection manager owns the rest.
     stack: &'static Stack<'static, ExternalController<BleConnector<'static>, 20>, DefaultPacketPool>,
 ) {
     let handle = manager.handle();
 
-    // One row for four joined loops. Wrapping the arms individually would need four slots
+    // One row for five joined loops. Wrapping the arms individually would need five slots
     // and this table has one spare, so it stays coarse until something makes a case for
     // spending them.
     variegated_checkin::watch(
         crate::checkin::MONITOR.claim(crate::checkin::CheckinId::BleDevices),
         join(
-            manager.run(scanner),
+            join(manager.run(scanner), manager.run_link_events(stack)),
             join(
                 join(reconcile_associations_loop(), bond_install_loop(stack, manager)),
                 join(reconnect_request_loop(handle.clone()), scan_request_loop(manager)),

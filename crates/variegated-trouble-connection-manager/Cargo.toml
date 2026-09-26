@@ -8,7 +8,7 @@ rust-version = "1.88"
 harness = false # do not use the built in cargo test harness -> resolve rust-analyzer errors
 
 [dependencies]
-trouble-host = { workspace = true, features = ["default-packet-pool", "central", "scan", "defmt"] }
+trouble-host = { workspace = true, features = ["default-packet-pool", "central", "scan", "security", "defmt"] }
 bt-hci.workspace = true
 embassy-sync.workspace = true
 embassy-time = { workspace = true, features = ["defmt"] }

@@ -39,6 +39,8 @@
 //! The generic costs one extra copy of this function's machine code, which is the same
 //! code a hand-written second loop would have cost anyway.
 
+use core::cell::Cell;
+
 use embassy_futures::select::{select, select3, Either, Either3};
 use embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex;
 use embassy_sync::channel::Sender;
@@ -433,6 +435,14 @@ pub async fn run_scale_slot<P: ScaleProtocol>(
             Some((_conn, gatt)) => {
                 log_info!("{} GATT client created", P::NAME);
 
+                // Whether `open` got as far as a session, for telling the two ways the GATT
+                // task can end first apart; see `made_progress` below.
+                let session_opened = Cell::new(false);
+
+                // The link's own events -- connection parameter requests above all, which a
+                // scale drops the link over if they go unanswered -- are not read here. The
+                // connection manager reads them for every peripheral; see
+                // `BleConnectionManager::run_link_events`.
                 let opened = select(P::run_gatt_task(&gatt), async {
                     let Some(mut session) = P::open(&gatt).await else {
                         log_error!("Failed to initialize {} scale", P::NAME);
@@ -440,6 +450,7 @@ pub async fn run_scale_slot<P: ScaleProtocol>(
                     };
 
                     log_info!("{} scale initialized successfully", P::NAME);
+                    session_opened.set(true);
 
                     // Only after `open` succeeds, never after `connect` does: a scale that
                     // is connected but not subscribed reports nothing, and saying it is up
@@ -544,10 +555,28 @@ pub async fn run_scale_slot<P: ScaleProtocol>(
                 log_info!("{} GATT task completed, connection dropped", P::NAME);
                 status::set_slot_connected(slot, false);
 
-                // `Either::First` means the GATT task ended first -- the link went away
-                // under a session that was working. Nothing to back off from: the loop goes
-                // straight back to waiting for the manager to reconnect.
-                matches!(opened, Either::First(()) | Either::Second(true))
+                // `Either::First` means the GATT task ended first. After a session opened,
+                // that is the link going away under a working session, and there is nothing
+                // to back off from: the loop goes straight back to waiting for the manager
+                // to reconnect.
+                //
+                // Before one opened, it is a failed setup, and it must take the backoff. The
+                // task returns at once on a link that is already down, so a slot told the
+                // link was up when it was not went round this loop without ever yielding --
+                // three times a millisecond, until the executor starved and the MCU crashed.
+                // The manager no longer reports a dead link as up, but nothing here should
+                // depend on that to avoid a spin.
+                match opened {
+                    Either::First(()) if !session_opened.get() => {
+                        log_warn!(
+                            "{} GATT task ended before the session opened; link already down",
+                            P::NAME
+                        );
+                        false
+                    }
+                    Either::First(()) | Either::Second(true) => true,
+                    Either::Second(false) => false,
+                }
             }
             None => {
                 log_error!("Failed to create {} GATT client", P::NAME);
