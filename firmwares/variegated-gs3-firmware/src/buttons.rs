@@ -150,6 +150,7 @@ use variegated_menu_content::machine::{
     MenuEffect, MenuIntent, MenuMachine, PanelSetting,
 };
 use variegated_menu_content::MenuProfile;
+use variegated_menu_content::tree::ExternalScreen;
 
 /// Which panel this is, for the shared tree.
 ///
@@ -874,7 +875,8 @@ impl ButtonEventHandler {
     fn close_menu(&mut self) {
         let outcome = self.menu.handle_close();
         for effect in outcome.effects.iter() {
-            self.apply_effect(*effect);
+            // A plain close carries no handover, so nothing here asks for a command.
+            let _ = self.apply_effect(*effect);
         }
         if outcome.command.is_some() {
             self.pending_command = outcome.command;
@@ -1240,10 +1242,11 @@ impl ButtonEventHandler {
             menu.handle(intent, &data, &self.menu_context, &PANEL)
         };
 
+        let mut commands: Vec<MachineCommand> = outcome.command.into_iter().collect();
         for effect in outcome.effects.iter() {
-            self.apply_effect(*effect);
+            commands.extend(self.apply_effect(*effect));
         }
-        outcome.command.into_iter().collect()
+        commands
     }
 
     /// Do the thing the menu named but cannot do itself.
@@ -1252,7 +1255,9 @@ impl ButtonEventHandler {
     /// the task loop; naming them is what let the deciding move into a crate that can be
     /// tested. The two log lines are kept deliberately -- they record a *decision*, and a menu
     /// that refuses silently is a class of field diagnostic that goes quiet.
-    fn apply_effect(&mut self, effect: MenuEffect) {
+    ///
+    /// Returns the command an effect needs sent, for the one that needs any.
+    fn apply_effect(&mut self, effect: MenuEffect) -> Option<MachineCommand> {
         match effect {
             MenuEffect::Closed => self.release_menu_data(),
             MenuEffect::DroppedRoutine => self.routine = None,
@@ -1279,12 +1284,21 @@ impl ButtonEventHandler {
                     Some(WifiRequest::new(self.menu_context.improv, Instant::now()));
                 self.menu_context.wifi_pending = true;
             }
-            // The panel's free-brew state is already what it draws while the pump is under the
-            // knob; the menu having closed is what reveals it. Nothing else to do here -- the
-            // controller is not told anything until the user dials a target.
-            MenuEffect::OpenExternal(screen) => defmt::info!("Menu: handing over to {}", screen),
+            // **This panel's free-brew screen is the brewing screen**, and `screen()` shows it
+            // only while the group reports brewing. Closing the menu alone therefore revealed
+            // the idle screen, and the row looked like it did nothing. So the handover starts
+            // the brew, which is exactly what button 5 does from idle: `update_status` then
+            // seeds `free_brew` from the controller on the edge into brewing, as it does for
+            // every other way a shot starts.
+            MenuEffect::OpenExternal(ExternalScreen::FreeBrew) => {
+                defmt::info!("Menu: handing over to free brew, starting the brew");
+                return Some(MachineCommand::StartBrewing(
+                    SingleGroupControllerGroups::SingleGroup.as_index(),
+                ));
+            }
             MenuEffect::Refused(refusal) => defmt::info!("Menu: refused, {}", refusal),
         }
+        None
     }
 
     /// Run the routine the selection is sitting on, skipping its parameter screen.
