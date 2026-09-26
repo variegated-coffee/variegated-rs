@@ -1710,6 +1710,95 @@ pub fn create_backflush_routine(group: GroupIndex, pump_duty_cycle: DutyCycleTyp
         shot_annotations: vec![],
     }
 }
+
+/// Pump duty through an open group, with no portafilter.
+///
+/// Nothing restricts the flow, so pressure stays near zero and the leak with it: what each step
+/// measures is displacement per revolution against the flowmeter, and with it the meter's own
+/// calibration. Fitting the leak needs [`create_blind_basket_hydraulic_calibration_routine`].
+///
+/// Five sparse steps of five seconds each, because every second here is water into the cup
+/// underneath: denser, longer steps overflowed it.
+pub fn create_open_group_hydraulic_calibration_routine(group: GroupIndex) -> Routine {
+    stepped_hydraulic_calibration_routine(
+        group,
+        "Hydraulic cal: open",
+        &[(20.0, 5.0), (40.0, 5.0), (60.0, 5.0), (80.0, 5.0), (100.0, 5.0)],
+    )
+}
+
+/// Pump duty, stepped upward, against a blind basket.
+///
+/// A sealed group has nowhere to put water, so at a fixed speed the pressure climbs until the
+/// pump's internal leak equals what it displaces, and holds there. Each step's settled pressure
+/// and rpm are therefore one point on the leak curve: leak(P) = displacement x rpm.
+///
+/// **Fixed duty, not pressure setpoints.** The first version stepped a pressure PID through 3,
+/// 6 and 9 bar, and measured nothing: the fill overshot to 8 bar, and a sealed group cannot
+/// shed pressure -- with the pump stopped the check valve holds it -- so the PID sat at zero
+/// through both lower steps. For the same reason the steps only go *up*: each equilibrium is
+/// reachable from below and not from above.
+///
+/// The first step is longer because it also fills the group: about 22 mL on the Silvia, some
+/// seven seconds at 20%. The top step stops at 60%, which the Silvia's brew-shot fit puts near
+/// 10 bar; past the OPV a step reads the valve and not the pump.
+pub fn create_blind_basket_hydraulic_calibration_routine(group: GroupIndex) -> Routine {
+    stepped_hydraulic_calibration_routine(
+        group,
+        "Hydraulic cal: blind",
+        &[(20.0, 15.0), (30.0, 10.0), (40.0, 10.0), (50.0, 10.0), (60.0, 10.0)],
+    )
+}
+
+/// Hold each `(duty percent, seconds)` in turn, brewing throughout.
+///
+/// The analysis is off the device: the shot log already records rpm, pressure, flow in and
+/// water in, which is everything a `PumpFlowModel` fit reads.
+fn stepped_hydraulic_calibration_routine(
+    group: GroupIndex,
+    name: &str,
+    steps: &[(f32, f32)],
+) -> Routine {
+    let last = steps.len() - 1;
+    let steps = steps
+        .iter()
+        .enumerate()
+        .map(|(i, &(duty, seconds))| {
+            let mut entry_command =
+                vec![RoutineCommand::SetGroupFixedDutyCycle(group, ParameterValue::Static(duty))];
+            // Duty first, as the backflush does, so the pump never starts under whatever mode
+            // the group was last left in.
+            if i == 0 {
+                entry_command.push(RoutineCommand::StartBrewing(group));
+            }
+            RoutineStep {
+                entry_command,
+                exits: vec![RoutineExit::new(
+                    RoutineExitCondition::After(ParameterValue::Static(seconds)),
+                    if i == last { RoutineStepExitType::Finished } else { RoutineStepExitType::NextStep },
+                )],
+                description: Some(format!("{duty:.0}% duty")),
+            }
+        })
+        .collect();
+
+    Routine {
+        version: ROUTINE_FORMAT_VERSION,
+        // A utility, so a shot library keeps these runs out of the list of what was pulled.
+        routine_type: RoutineType::UserDefinedUtility,
+        name: name.into(),
+        parameters: vec![],
+        derived_parameters: vec![],
+        steps,
+        // Pump off before the brew stops, whether the routine finished or was cancelled, so
+        // the next manual brew does not inherit a fixed duty.
+        finally: vec![RoutineCommand::SetGroupOff(group), RoutineCommand::StopBrewing(group)],
+        // Pressure and the flowmeter are built into both machines; nothing to pair.
+        prerequisites: vec![],
+        shot_annotations: vec![],
+    }
+}
+
 #[cfg(test)]
 mod transition_origin_tests {
     //! Where a transition's ramp starts.

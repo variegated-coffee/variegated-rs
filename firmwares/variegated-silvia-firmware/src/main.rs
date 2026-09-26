@@ -58,7 +58,11 @@ use w25q32jv::W25q32jv;
 // The trait is aliased because `RoutineRepository` is taken here by the mutex alias below,
 // which is what the rest of this firmware passes around. `storage_task` needs the trait in
 // scope to call `optimize_storage`.
-use variegated_controller_lib::routine::{SequentialStorageRoutineRepository, RoutineRepository as RoutineRepositoryTrait};
+use variegated_controller_lib::routine::{
+    create_blind_basket_hydraulic_calibration_routine,
+    create_open_group_hydraulic_calibration_routine, SequentialStorageRoutineRepository,
+    RoutineRepository as RoutineRepositoryTrait,
+};
 // `ScheduleStore` is the trait; the alias below shadows nothing, but it is imported under its
 // own name here to match how `RoutineRepository` is handled directly above.
 use variegated_controller_lib::schedule::{run_schedule, ScheduleStore as ScheduleStoreTrait, SequentialStorageScheduleStore};
@@ -1308,6 +1312,28 @@ async fn main_task(spawner: Spawner) -> ! {
         ),
     ));
 
+    // The hydraulic calibrations are internal routines, which are never written to flash, so
+    // the objection above to seeding does not reach them: they are part of the firmware, and
+    // there is nothing for a user to have deleted. `Internal(1)` and `(2)` match the GS3's,
+    // which keeps its backflush at `Internal(0)`.
+    {
+        let mut repository = routine_repository_ref.lock().await;
+        repository
+            .add_internal_routine(
+                variegated_controller_types::RoutineIndex::Internal(1),
+                create_open_group_hydraulic_calibration_routine(SingleGroup.as_index()),
+            )
+            .await
+            .unwrap();
+        repository
+            .add_internal_routine(
+                variegated_controller_types::RoutineIndex::Internal(2),
+                create_blind_basket_hydraulic_calibration_routine(SingleGroup.as_index()),
+            )
+            .await
+            .unwrap();
+    }
+
     // The fourth thing on the flash chip, over `SCHEDULES_RANGE` -- the same range the
     // dual-boiler has been using, named in `settings` so the map lives in one place.
     //
@@ -1647,11 +1673,11 @@ async fn main_task(spawner: Spawner) -> ! {
     // `steam_boiler_control_state` and presents it to the rest of the system as a separate
     // boiler. `EnableBoiler(1)` on a single-boiler machine reads like a mistake and is not.
     //
-    // Not `RunRoutine(RoutineIndex::Internal(2))`, which cannot work twice over: nothing on
-    // this board registers an internal routine -- `add_internal_routine` is never called and
-    // `add_routine` only ever assigns `Custom` indices -- and no routine could enter steam
-    // mode anyway, because `RoutineCommand` has no `EnableBoiler`.
-    // Flipping the switch logged "Routine not found: Internal(2)" and did nothing.
+    // Not `RunRoutine(RoutineIndex::Internal(2))`, which never worked: no routine can enter
+    // steam mode, because `RoutineCommand` has no `EnableBoiler`. When this was written nothing
+    // was registered there either, and flipping the switch logged "Routine not found:
+    // Internal(2)" and did nothing. `Internal(2)` is now the blind-basket hydraulic
+    // calibration, which the steam switch must certainly not start.
     //
     // `.with_initial_state()` because a switch has a position at power-on and edges alone
     // would miss it; see its documentation.

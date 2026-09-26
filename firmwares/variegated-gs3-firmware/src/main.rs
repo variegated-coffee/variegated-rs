@@ -106,7 +106,11 @@ use backlight_controller::{backlight_task, BacklightPeripherals};
 use ads_measurement_coordinator::Ads124S08MeasurementCoordinator;
 use variegated_hal::SyncSendRawMutex;
 use variegated_controller_lib::dual_boiler_single_group::{DualBoilerSingleGroupController, DualBoilerSingleGroupPersistentConfiguration};
-use variegated_controller_lib::routine::{create_backflush_routine, RoutineRepository, SequentialStorageRoutineRepository};
+use variegated_controller_lib::routine::{
+    create_backflush_routine, create_blind_basket_hydraulic_calibration_routine,
+    create_open_group_hydraulic_calibration_routine, RoutineRepository,
+    SequentialStorageRoutineRepository,
+};
 use variegated_controller_lib::settings::{SequentialStorageSettingsStorage, SettingsStorage};
 use variegated_controller_types::SingleGroupControllerGroups::SingleGroup;
 use variegated_fdc1004::Channel::{CIN3, CIN4};
@@ -2705,6 +2709,14 @@ async fn main_task(
     routine_repository.add_internal_routine(
         RoutineIndex::Internal(0),
         create_backflush_routine(SingleGroup.as_index(), DutyCycleType::new(50))
+    ).await.unwrap();
+    routine_repository.add_internal_routine(
+        RoutineIndex::Internal(1),
+        create_open_group_hydraulic_calibration_routine(SingleGroup.as_index())
+    ).await.unwrap();
+    routine_repository.add_internal_routine(
+        RoutineIndex::Internal(2),
+        create_blind_basket_hydraulic_calibration_routine(SingleGroup.as_index())
     ).await.unwrap();
 
     let routine_repository_ref = ROUTINE_REPOSITORY.init(Mutex::new(routine_repository));
