@@ -3416,6 +3416,7 @@ async fn main_task(
         Some(shot_upload_config_watch.sender()),
         peripheral_registry,
         machine_definition,
+        variegated_controller_types::PumpFlowModel::GS3,
         Some(watchdog),
         interlock_enabled_signal,
         contention_strategy_signal,

@@ -16,7 +16,7 @@ use heapless::index_map::FnvIndexMap;
 #[allow(unused_imports)]
 use num_traits::Float;
 use variegated_controller_types::{
-    CommsStatus, PeripheralId, RoutineExecutionStatus, WirelessConnectionStatus,
+    CommsStatus, PeripheralId, PumpFlowModel, RoutineExecutionStatus, WirelessConnectionStatus,
 };
 
 use crate::routine::RoutineExecutionContext;
@@ -89,8 +89,9 @@ pub fn extraction_rate(
 /// clearances at a rate set by the pressure it is working against. The rpm is divided by 60
 /// because the tacho reports revolutions per *minute* and every flow in this codebase is mL/s.
 ///
-/// **The displacement is the manufacturer's, not a fitted number.** This machine runs a
-/// Fluid-o-Tech FG304, whose MG304 head has 4 mm gears and a nominal 0.3 mL/rev. An earlier
+/// **The displacement is the manufacturer's, not a fitted number.** Both machines run a
+/// Fluid-o-Tech FG304 pump-motor unit, and the FG200/300 series with 4 mm gears is nominally
+/// 0.3 mL/rev. An earlier
 /// version of this model used 0.241 -- 80% of that, i.e. a figure with slip already baked in --
 /// so the leakage term then subtracted slip a second time, and the model read low at every
 /// pressure above about 6 bar. At the 9-bar plateau it reported 0.33 mL/s where the flowmeter
@@ -106,16 +107,17 @@ pub fn extraction_rate(
 /// ~1.1 bar the implied leak holds at 1.81 mL/s while displacement swings from 2.46 to
 /// 7.92 mL/s, so the loss is pressure-driven and not speed-driven.
 ///
-/// **These constants are the GS3's.** The Silvia runs the same FG304 but leaks materially more
-/// at the same pressure, so another machine -- or this one after a rebuild -- needs a re-fit
-/// rather than a re-use. They are brew-temperature constants: clearance leak scales roughly with
-/// 1/viscosity, and water at 93 °C is some 2.7x thinner than the 20 °C the datasheet's curves
-/// assume, which is also why the pump never reaches 0.3 mL/rev in service.
+/// **The constants are per machine, in [`PumpFlowModel`].** The Silvia runs the same FG304 as
+/// the GS3 and still leaks about 1.45x as much at the same pressure, so another machine -- or
+/// either of these after a rebuild -- needs a re-fit rather than a re-use. They are
+/// brew-temperature constants: clearance leak scales roughly with 1/viscosity, and water at 93 °C
+/// is some 2.7x thinner than the 20 °C the datasheet's curves assume, which is also why the pump
+/// never reaches 0.3 mL/rev in service. The numbers below are the GS3's.
 ///
 /// **What this predicts is flow into the group, not pump output.** An earlier version of this
 /// comment claimed the opposite -- that the OPV sits between the pump and the meter, so the two
 /// are supposed to diverge and the gap is the bleed. That does not survive the way the constants
-/// were actually derived: they were fitted against this machine's own flowmeter, so the leakage
+/// were actually derived: they were fitted against each machine's own flowmeter, so the leakage
 /// term absorbs pump clearance leak and whatever the valve bleeds off, together, and the result
 /// predicts the quantity the meter measures.
 ///
@@ -138,27 +140,20 @@ pub fn extraction_rate(
 /// transducer is mapped by a bare `linear_range_mapping(0.5, 4.5, ...)` with no clamp of its own,
 /// so anything under 0.5 V -- a cold boot, an unplugged sensor -- arrives here negative, and a
 /// fractional power of a negative base is NaN.
-pub fn pump_flow_rate(pump_rpm: Option<f32>, pressure: Option<f32>) -> Option<f32> {
+pub fn pump_flow_rate(
+    model: &PumpFlowModel,
+    pump_rpm: Option<f32>,
+    pressure: Option<f32>,
+) -> Option<f32> {
     let rpm = pump_rpm?;
     let pressure = pressure?;
 
-    let displaced = PUMP_DISPLACEMENT_ML_PER_REV * rpm / 60.0;
+    let displaced = model.displacement_ml_per_rev * rpm / 60.0;
     let leaked =
-        PUMP_LEAKAGE_COEFFICIENT * pressure.max(0.0).powf(PUMP_LEAKAGE_PRESSURE_EXPONENT);
+        model.leakage_coefficient * pressure.max(0.0).powf(model.leakage_pressure_exponent);
 
     Some((displaced - leaked).max(0.0))
 }
-
-/// Millilitres displaced per revolution: the FG304's MG304 head, 4 mm gears, taken from the
-/// manufacturer's model-number matrix rather than from a fit.
-const PUMP_DISPLACEMENT_ML_PER_REV: f32 = 0.300;
-
-/// Internal leakage at one bar, mL/s, scaled by pressure raised to the exponent below.
-const PUMP_LEAKAGE_COEFFICIENT: f32 = 1.81;
-
-/// Leakage grows sublinearly with pressure -- transitional rather than laminar flow through the
-/// clearances. Fitted; 1.0 fits the same recorded shots four times worse.
-const PUMP_LEAKAGE_PRESSURE_EXPONENT: f32 = 0.65;
 
 /// Project a running routine into the status the interfaces read.
 ///
@@ -189,6 +184,9 @@ pub fn routine_execution_status<StateT, ConfigT>(
 mod tests {
     use super::*;
 
+    /// The pump tests below are the GS3's unless they say otherwise; the constants are its.
+    const GS3: PumpFlowModel = PumpFlowModel::GS3;
+
     /// No conductivity means no rate, whatever the flow.
     #[test]
     fn extraction_rate_needs_conductivity() {
@@ -216,13 +214,13 @@ mod tests {
     /// A machine with no tacho reports no pump flow, whatever the pressure.
     #[test]
     fn pump_flow_rate_needs_an_rpm() {
-        assert_eq!(pump_flow_rate(None, Some(6.0)), None);
+        assert_eq!(pump_flow_rate(&GS3, None, Some(6.0)), None);
     }
 
     /// The leakage term needs a pressure, so there is no estimate without one.
     #[test]
     fn pump_flow_rate_needs_a_pressure() {
-        assert_eq!(pump_flow_rate(Some(1500.0), None), None);
+        assert_eq!(pump_flow_rate(&GS3, Some(1500.0), None), None);
     }
 
     /// A normal operating point: 1500 rpm against 6 bar.
@@ -234,7 +232,7 @@ mod tests {
     /// while the model was wrong everywhere else. The two tests below are the ones with teeth.
     #[test]
     fn pump_flow_rate_models_a_normal_point() {
-        let flow = pump_flow_rate(Some(1500.0), Some(6.0)).expect("both inputs present");
+        let flow = pump_flow_rate(&GS3, Some(1500.0), Some(6.0)).expect("both inputs present");
         assert!((flow - 1.6997).abs() < 1e-3, "got {flow}");
     }
 
@@ -246,9 +244,9 @@ mod tests {
     #[test]
     fn pump_flow_rate_leakage_grows_sublinearly_with_pressure() {
         // Fast enough that nothing clamps at either pressure.
-        let dry = pump_flow_rate(Some(3000.0), Some(0.0)).expect("both inputs present");
-        let at_two = pump_flow_rate(Some(3000.0), Some(2.0)).expect("both inputs present");
-        let at_eight = pump_flow_rate(Some(3000.0), Some(8.0)).expect("both inputs present");
+        let dry = pump_flow_rate(&GS3, Some(3000.0), Some(0.0)).expect("both inputs present");
+        let at_two = pump_flow_rate(&GS3, Some(3000.0), Some(2.0)).expect("both inputs present");
+        let at_eight = pump_flow_rate(&GS3, Some(3000.0), Some(8.0)).expect("both inputs present");
 
         let ratio = (dry - at_eight) / (dry - at_two);
         assert!((ratio - 2.462).abs() < 0.01, "got {ratio}");
@@ -273,11 +271,40 @@ mod tests {
             (1689.0, 8.98, 0.83, "9-bar plateau"),
             (3032.0, 8.46, 7.52, "group flush"),
         ] {
-            let modelled = pump_flow_rate(Some(rpm), Some(pressure)).expect("both inputs present");
+            let modelled = pump_flow_rate(&GS3, Some(rpm), Some(pressure)).expect("both inputs present");
             let ratio = modelled / metered;
             assert!(
                 (0.85..=1.15).contains(&ratio),
                 "{label}: modelled {modelled}, meter read {metered}, ratio {ratio}"
+            );
+        }
+    }
+
+    /// The Silvia's model stays within 0.2 mL/s of its own water counter, over the windows it was
+    /// fitted on.
+    ///
+    /// An absolute band rather than the ratio the GS3's test uses, because the Silvia's flows are
+    /// small against its leak: at 3 bar the pump displaces 5.8 mL/s and 0.29 of it reaches the
+    /// group, so a ratio there measures the counter's resolution more than the model. The GS3's
+    /// constants miss these same points by 1.7-2.6 mL/s, which is what this is here to catch --
+    /// a controller handed the other machine's model.
+    ///
+    /// All four from shot `02zdrzc8wk66csqg9bapwdxkn0`: slope of the water counter, mean rpm and
+    /// mean pressure across each window. The 8.4-bar peak was fitted too but is left out here as
+    /// the least steady of them.
+    #[test]
+    fn silvia_pump_flow_rate_stays_close_to_its_counter() {
+        for (rpm, pressure, metered, label) in [
+            (1155.0, 3.14, 0.287, "3-bar preinfusion"),
+            (1565.0, 4.87, 0.558, "declining through 4.9 bar"),
+            (1831.0, 6.52, 0.481, "declining through 6.5 bar"),
+            (1474.0, 3.99, 0.833, "4-bar hold"),
+        ] {
+            let modelled = pump_flow_rate(&PumpFlowModel::SILVIA, Some(rpm), Some(pressure))
+                .expect("both inputs present");
+            assert!(
+                (modelled - metered).abs() < 0.2,
+                "{label}: modelled {modelled}, counter slope {metered}"
             );
         }
     }
@@ -292,7 +319,7 @@ mod tests {
     /// clamp as a comparison.
     #[test]
     fn pump_flow_rate_survives_a_negative_pressure_reading() {
-        let flow = pump_flow_rate(Some(1500.0), Some(-0.05)).expect("both inputs present");
+        let flow = pump_flow_rate(&GS3, Some(1500.0), Some(-0.05)).expect("both inputs present");
         assert!(!flow.is_nan(), "got {flow}");
         // Treated as no back-pressure, so the full displacement comes through.
         assert!((flow - 7.5).abs() < 1e-3, "got {flow}");
@@ -303,7 +330,7 @@ mod tests {
     /// The unclamped model says -7.55 mL/s here, which is the case the clamp exists for.
     #[test]
     fn pump_flow_rate_clamps_a_stopped_pump_to_zero() {
-        assert_eq!(pump_flow_rate(Some(0.0), Some(9.0)), Some(0.0));
+        assert_eq!(pump_flow_rate(&GS3, Some(0.0), Some(9.0)), Some(0.0));
     }
 
     /// With nothing received, there is nothing to extrapolate and no age to report.

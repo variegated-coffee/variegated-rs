@@ -24,6 +24,7 @@ use variegated_hal::{ServiceMechanism, ServiceMechanismError};
 use variegated_controller_types::ServiceAction;
 use variegated_controller_types::{BoilerControlMode, BoilerIndex, BoilerStatus, SteamWandIndex, ValveOpenType, WaterTapIndex, BrewStatus, CommsStatus, Configuration, DutyCycleType, FillConfiguration, FlowRateType, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, PidParameters, GroupIndex, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, Output, PumpOutput, RoutineIndex, Status, StorageCommand, WaterLevelType, WaterDispersalPumpStrategy, WaterTapStatus, TankStatus, RoutineParameters, MachineMode, OutputVolumeType};
 use variegated_controller_types::MachineDefinition;
+use variegated_controller_types::PumpFlowModel;
 // `ValveOpenType` is imported unconditionally above: the shared dispatcher names it in
 // `set_steam_valve_openness`, which exists in every build even on a machine whose steam
 // commands are a refusal.
@@ -443,6 +444,9 @@ impl<
         shot_upload_config_publisher: Option<embassy_sync::watch::Sender<'a, ChannelM, ShotUploadConfig, 2>>,
         peripheral_registry: &'a PeripheralRegistry<'a>,
         machine_definition: &'a MachineDefinition,
+        // This machine's fitted pump constants. Per machine rather than per pump: see
+        // `PumpFlowModel`.
+        pump_flow_model: PumpFlowModel,
         watchdog: Option<Watchdog>,
         interlock_enabled_signal: &'static embassy_sync::signal::Signal<embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex, bool>,
         contention_strategy_signal: &'static embassy_sync::signal::Signal<embassy_sync::blocking_mutex::raw::CriticalSectionRawMutex, variegated_controller_types::HeatingElementContentionStrategy>,
@@ -580,7 +584,7 @@ impl<
             // Shot state tracking initialization
             shot_state: crate::ShotStateTracker::new(),
             input_volume_at_first_drop: None,
-            input_flow_estimator: crate::FlowEstimator::new(),
+            input_flow_estimator: crate::FlowEstimator::new(pump_flow_model),
             last_fused_input_flow_rate: None,
             manual_shot_active: false,
             pending_settle: None,
@@ -1597,6 +1601,7 @@ impl<
             // Worth reading against `input_flow_rate` above: they agree at steady state and
             // part company during a pressure ramp.
             pump_flow_rate: command::status::pump_flow_rate(
+                self.input_flow_estimator.pump_flow_model(),
                 self.group.get_pump_rpm(),
                 self.group.get_pressure(),
             ),

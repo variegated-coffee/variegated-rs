@@ -16,7 +16,7 @@ use movavg::MovAvg;
 use variegated_control_algorithm::pid::{PidCtrl, PidIn, PidOut};
 use variegated_hal::{Boiler, Group, Tank, PeripheralRegistry, ServiceMechanism, ServiceMechanismError};
 use variegated_controller_types::ServiceAction;
-use variegated_controller_types::{BoilerControlMode, BoilerControlState, BoilerIndex, BoilerStatus, BrewStatus, CommsStatus, Configuration, DutyCycleType, FlowRateType, GroupIndex, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, GroupBrewControlState, PidParameters, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, MachineMode, Output, PumpOutput, SteamWandIndex, ValveOpenType, WaterTapIndex, WaterDispersalPumpStrategy, RoutineIndex, SingleBoilerSingleGroupControllerState, Status, MachineDefinition, TankStatus, WaterLevelType, RoutineParameters, OutputVolumeType, StorageCommand};
+use variegated_controller_types::{BoilerControlMode, BoilerControlState, BoilerIndex, BoilerStatus, BrewStatus, CommsStatus, Configuration, DutyCycleType, FlowRateType, GroupIndex, HexadecimalDutyCycleType, InputVolumeType, GroupBrewControlMode, GroupBrewControlState, PidParameters, BrewLimitStatus, GroupStatus, MachineCommand, MachineConfiguration, MachineMode, Output, PumpOutput, SteamWandIndex, ValveOpenType, WaterTapIndex, WaterDispersalPumpStrategy, RoutineIndex, SingleBoilerSingleGroupControllerState, Status, MachineDefinition, PumpFlowModel, TankStatus, WaterLevelType, RoutineParameters, OutputVolumeType, StorageCommand};
 use crate::command;
 use crate::command::pump::{PumpLoopContext, PumpQuantity};
 use crate::command::MachineCommandContext;
@@ -171,10 +171,7 @@ pub struct SingleBoilerSingleGroupController<
     /// Input flow estimated from the pump model and corrected against the flowmeter's exact
     /// cumulative count, rather than differenced out of it. See the dual-boiler twin.
     ///
-    /// **Biased on this machine until its own constants are fitted.** `pump_flow_rate`'s
-    /// displacement and leakage are the GS3's, and this pump leaks materially more at the same
-    /// pressure. The estimator's adaptive gain absorbs a good deal of that, but the correction
-    /// is bounded, so treat the number here as provisional rather than as the GS3's is.
+    /// Holds this machine's pump model, which `send_status` also reads for `pump_flow_rate`.
     input_flow_estimator: crate::FlowEstimator,
     /// What the estimator said on the last pass, for `send_status` to publish. `None` is "no
     /// estimate", never "no flow".
@@ -307,6 +304,9 @@ impl<
         storage_command_sender: Sender<'a, ChannelM, StorageCommand, 4>,
         peripheral_registry: &'a PeripheralRegistry<'a>,
         machine_definition: &'a MachineDefinition,
+        // This machine's fitted pump constants. Per machine rather than per pump: see
+        // `PumpFlowModel`.
+        pump_flow_model: PumpFlowModel,
         bluetooth_store: BluetoothStoreT,
         // Where an accepted `ScanForBluetoothPeripherals` goes, carrying the duration in
         // milliseconds. `None` on a machine whose comms processor is not wired for it, in
@@ -398,7 +398,7 @@ impl<
             previous_brew: None,
             curve_start_time: None,
             shot_state: crate::ShotStateTracker::new(),
-            input_flow_estimator: crate::FlowEstimator::new(),
+            input_flow_estimator: crate::FlowEstimator::new(pump_flow_model),
             last_fused_input_flow_rate: None,
             comms_status: None,
             comms_status_received_instant: None,
@@ -1242,25 +1242,17 @@ impl<
             brew_control_target: self.last_brew_target,
             // Set by `update_pump`, which is the only place that knows whether the limit won.
             brew_limit: self.last_brew_limit,
-            // **Reporting a number fitted to a different machine.** Since `04ece3f` the Silvia
-            // passes a tacho, so this stopped being `None` -- but the two constants in
-            // `pump_flow_rate` are the GS3's, and the Silvia's pump leaks materially more at the
-            // same pressure despite being the same FG304. Measured against its own flow meter
-            // it delivers roughly a third of the GS3's effective displacement at 8 bar, so what
-            // this publishes for the Silvia is wrong by a wide margin, in the optimistic
-            // direction. Fixing it means fitting that machine's own leakage, not reusing this.
+            // The model with whatever constants the firmware passed. Until those were per
+            // machine this published the GS3's for the Silvia, which read about 2 mL/s high at
+            // every pressure and pinned the estimator's gain on its lower rail.
             pump_flow_rate: command::status::pump_flow_rate(
+                self.input_flow_estimator.pump_flow_model(),
                 self.group.get_pump_rpm(),
                 self.group.get_pressure(),
             ),
             // The model and the flowmeter fused -- see `flow_estimator`. Leads
             // `input_flow_rate` by the group delay of its trailing boxcar, and `None` here is
             // "no estimate" rather than "no flow".
-            //
-            // Carries the same caveat as `pump_flow_rate` above, for the same reason: the model
-            // underneath it is fitted to the GS3. The estimator's gain absorbs part of that
-            // against this machine's own meter, but the correction is bounded, so this is
-            // provisional here in a way it is not on the GS3.
             fused_input_flow_rate: self.last_fused_input_flow_rate,
             // Still a placeholder, and now the only one of the pair that is -- the two are no
             // longer symmetrical, and anything reading them together will take this live zero

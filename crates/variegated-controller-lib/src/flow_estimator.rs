@@ -52,7 +52,9 @@
 //! rather than as no information. `fused_input_flow_rate` is already `Option`, so `None`
 //! reaches the wire with no sentinel and no ambiguity.
 
-use variegated_controller_types::{FlowRateType, InputVolumeType, PressureType, RPMType};
+use variegated_controller_types::{
+    FlowRateType, InputVolumeType, PressureType, PumpFlowModel, RPMType,
+};
 
 use crate::command::status::pump_flow_rate;
 
@@ -146,6 +148,7 @@ struct Anchor {
 /// and the water temperature, not of one shot.
 #[derive(Clone, Copy, Debug)]
 pub struct FlowEstimator {
+    pump: PumpFlowModel,
     gain: f32,
     anchor: Option<Anchor>,
     ml_per_pulse: Option<f32>,
@@ -153,9 +156,12 @@ pub struct FlowEstimator {
     last_pulse_millis: Option<u64>,
 }
 
-impl Default for FlowEstimator {
-    fn default() -> Self {
+impl FlowEstimator {
+    /// No `Default`: there is no machine-independent pump, and a default would be the GS3's
+    /// wearing no name -- which is how the Silvia came to publish it.
+    pub fn new(pump: PumpFlowModel) -> Self {
         Self {
+            pump,
             gain: 1.0,
             anchor: None,
             ml_per_pulse: None,
@@ -163,11 +169,11 @@ impl Default for FlowEstimator {
             last_pulse_millis: None,
         }
     }
-}
 
-impl FlowEstimator {
-    pub fn new() -> Self {
-        Self::default()
+    /// The pump model this estimator predicts with. The controllers publish the raw model's
+    /// reading through this too, so the two can never be computed from different machines.
+    pub fn pump_flow_model(&self) -> &PumpFlowModel {
+        &self.pump
     }
 
     /// The correction the model is currently carrying. 1.0 is "the model is believed as-is".
@@ -201,7 +207,7 @@ impl FlowEstimator {
         now_millis: u64,
         inputs: FlowEstimatorInputs,
     ) -> Option<FlowRateType> {
-        let model = match pump_flow_rate(inputs.pump_rpm, inputs.pressure) {
+        let model = match pump_flow_rate(&self.pump, inputs.pump_rpm, inputs.pressure) {
             Some(model) => model,
             None => {
                 // No rpm or no pressure: the predictor has nothing to say, and saying zero
@@ -326,10 +332,14 @@ impl FlowEstimator {
 mod tests {
     use super::*;
 
+    /// The model these tests run against. Paired with the GS3's meter below.
+    const PUMP: PumpFlowModel = PumpFlowModel::GS3;
+
     /// Rpm that puts the model at a given flow for a given pressure, by inverting it.
     fn rpm_for(flow: f32, pressure: f32) -> f32 {
         // `pump_flow_rate` is displacement minus leakage; invert the displacement half.
-        (flow + 1.81 * pressure.powf(0.65)) * 60.0 / 0.300
+        (flow + PUMP.leakage_coefficient * pressure.powf(PUMP.leakage_pressure_exponent)) * 60.0
+            / PUMP.displacement_ml_per_rev
     }
 
     fn inputs(flow: f32, pressure: f32, pulses: f32, ml_per_pulse: f32) -> FlowEstimatorInputs {
@@ -352,7 +362,7 @@ mod tests {
     /// A per-tick difference reads those four as a stopped pump.
     #[test]
     fn holds_the_estimate_between_pulses() {
-        let mut est = FlowEstimator::new();
+        let mut est = FlowEstimator::new(PUMP);
         est.start();
 
         let flow = 0.75;
@@ -380,7 +390,7 @@ mod tests {
     /// and quietly hand back the latency the module exists to remove.
     #[test]
     fn follows_a_step_without_lag() {
-        let mut est = FlowEstimator::new();
+        let mut est = FlowEstimator::new(PUMP);
         est.start();
         est.update(0, inputs(0.0, 1.0, 0.0, GS3_ML_PER_PULSE));
         est.update(100, inputs(0.0, 1.0, 0.0, GS3_ML_PER_PULSE));
@@ -397,7 +407,7 @@ mod tests {
     /// A model biased high is pulled back down by the counter.
     #[test]
     fn absorbs_a_biased_model() {
-        let mut est = FlowEstimator::new();
+        let mut est = FlowEstimator::new(PUMP);
         est.start();
 
         // The meter sees 20% less than the model claims.
@@ -421,7 +431,7 @@ mod tests {
     /// Absent pressure, absent rpm and a silent meter are all "no estimate", never zero flow.
     #[test]
     fn never_fails_open_to_zero() {
-        let mut est = FlowEstimator::new();
+        let mut est = FlowEstimator::new(PUMP);
         est.start();
 
         let no_pressure = FlowEstimatorInputs {
@@ -437,7 +447,7 @@ mod tests {
         assert_eq!(est.update(100, no_rpm), None);
 
         // A meter that stops reporting while the model insists on 3 ml/s.
-        let mut stuck = FlowEstimator::new();
+        let mut stuck = FlowEstimator::new(PUMP);
         stuck.start();
         for tick in 0..80u64 {
             let out = stuck.update(tick * 100, inputs(3.0, 6.0, 0.0, GS3_ML_PER_PULSE));
@@ -451,7 +461,7 @@ mod tests {
     /// A stopped pump is a positive claim that nothing is flowing, and stays one.
     #[test]
     fn a_stopped_pump_reads_zero_rather_than_unknown() {
-        let mut est = FlowEstimator::new();
+        let mut est = FlowEstimator::new(PUMP);
         est.start();
         for tick in 0..20u64 {
             let out = est.update(
@@ -472,7 +482,7 @@ mod tests {
     /// publications while others carry none.
     #[test]
     fn tolerates_a_jittering_tick() {
-        let mut est = FlowEstimator::new();
+        let mut est = FlowEstimator::new(PUMP);
         est.start();
 
         let flow = 1.5f32;
@@ -500,7 +510,7 @@ mod tests {
     /// the leakage a cold machine has.
     #[test]
     fn does_not_adapt_outside_a_brew() {
-        let mut est = FlowEstimator::new();
+        let mut est = FlowEstimator::new(PUMP);
         est.start();
 
         let mut delivered = 0.0f32;

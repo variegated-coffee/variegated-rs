@@ -1584,6 +1584,9 @@ async fn main_task(spawner: Spawner) -> ! {
         storage_command_channel.sender(),
         &peripheral_registry,
         machine_definition,
+        // Same FG304 as the GS3, and still not its constants: this one leaks about 1.45x as
+        // much at the same pressure. Like `ML_PER_PULSE`, not transferable between the two.
+        variegated_controller_types::PumpFlowModel::SILVIA,
         bluetooth_store,
         Some(bluetooth_scan_channel.sender()),
         // No refusal sink: this machine's display has no notice vocabulary to draw one with, so
