@@ -10,7 +10,7 @@
 use variegated_controller_types::{
     BoilerControlMode, BoilerControlState, BoilerControlTargetValuesUpdate, BoilerIndex,
     GroupBrewControlMode, GroupBrewControlTargetValues, GroupBrewControlTargetValuesUpdate,
-    GroupBrewLimitMode, GroupIndex, PidParameterTarget, PidParameters,
+    GroupBrewLimitMode, GroupIndex, HexadecimalDutyCycleType, PidParameterTarget, PidParameters,
 };
 use variegated_log::{log_error, log_info};
 
@@ -185,6 +185,31 @@ pub fn set_group_brew_limit<C: ConfigurationAccess>(
         apply_group_brew_values(&mut state.values, update);
     }
     TargetOutcome::ephemeral(CurveAction::Leave)
+}
+
+/// `TakeOverRoutine`'s retarget: fixed duty, at the duty the pump is being driven at.
+///
+/// `commanded` is on the pump's own 0-255 scale and is converted to the target's percent to the
+/// nearest step, so the handover moves the pump by at most half a percent. Not snapped to the
+/// panel's 5% grid: a routine that was holding 37% hands over at 37%.
+///
+/// Everything but the mode and the duty is left as the caller has it, which after a takeover is
+/// the pre-routine configuration -- so a limit the routine armed is already gone, and one the
+/// user had armed before it is kept.
+pub fn take_over_group_brew<C: ConfigurationAccess>(
+    config: &mut C,
+    index: GroupIndex,
+    commanded: HexadecimalDutyCycleType,
+) -> TargetOutcome {
+    set_group_brew_control_target(
+        config,
+        index,
+        GroupBrewControlMode::FixedDutyCycle,
+        Some(GroupBrewControlTargetValuesUpdate {
+            duty_cycle: Some(commanded.into()),
+            ..GroupBrewControlTargetValuesUpdate::default()
+        }),
+    )
 }
 
 /// `SetPidParameters`: replace one loop's gains.
@@ -407,6 +432,50 @@ mod tests {
             config.group_brew_control_state_mut(0).unwrap().limit,
             GroupBrewLimitMode::Unlimited
         );
+    }
+
+    // ---- routine takeover ---------------------------------------------------------------
+
+    /// A takeover mid-ramp lands on fixed duty at the pump's own duty, and stops the ramp.
+    ///
+    /// 94/255 is 36.9%: it must become 37, not the 35 the panel's 5% grid would give it. The
+    /// limit and every other setpoint are the caller's and must come through untouched.
+    #[test]
+    fn a_takeover_holds_the_commanded_duty_and_nothing_else() {
+        let mut config = SingleBoilerSingleGroupConfiguration::default();
+        let _ = set_group_brew_limit(
+            &mut config,
+            0,
+            GroupBrewLimitMode::MaxPressure,
+            Some(GroupBrewControlTargetValuesUpdate {
+                max_pressure: Some(9.0),
+                ..GroupBrewControlTargetValuesUpdate::default()
+            }),
+        );
+        let _ = set_group_brew_control_target(
+            &mut config,
+            0,
+            GroupBrewControlMode::PressureCurve,
+            Some(GroupBrewControlTargetValuesUpdate {
+                pressure: Some(6.0),
+                ..GroupBrewControlTargetValuesUpdate::default()
+            }),
+        );
+        let before = *config.group_brew_control_state_mut(0).unwrap();
+
+        let outcome = take_over_group_brew(&mut config, 0, HexadecimalDutyCycleType::new(94));
+
+        let after = *config.group_brew_control_state_mut(0).unwrap();
+        assert_eq!(after.mode, GroupBrewControlMode::FixedDutyCycle);
+        assert_eq!(after.values.duty_cycle, DutyCycleType::new(37));
+        assert_eq!(after.limit, before.limit, "the limit moved");
+        assert_eq!(
+            after.values,
+            GroupBrewControlTargetValues { duty_cycle: DutyCycleType::new(37), ..before.values },
+            "a setpoint other than the duty moved"
+        );
+        assert_eq!(outcome.curve, CurveAction::Clear, "the ramp must stop at the handover");
+        assert!(!outcome.persist);
     }
 
     /// A group this machine does not have changes nothing.

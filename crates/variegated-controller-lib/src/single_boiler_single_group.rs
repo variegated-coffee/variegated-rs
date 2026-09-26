@@ -1359,6 +1359,9 @@ impl<
             MachineCommand::CancelRoutine => {
                 self.handle_routine_exit(true).await;
             }
+            MachineCommand::TakeOverRoutine => {
+                self.handle_routine_takeover().await;
+            }
             _ => {
                 // All other commands delegate to the finally handler
                 self.handle_machine_command(command).await;
@@ -1696,6 +1699,31 @@ impl<
         } else {
             log_warn!("No routine to exit");
         }
+    }
+
+    /// `TakeOverRoutine`: drop the routine and leave its brew running under manual control.
+    ///
+    /// [`Self::handle_routine_exit`] less the things that end a shot: no `finally`, which is
+    /// there to stop the brew; no state transition, so a `Brewing` machine stays `Brewing`; and
+    /// no closing of the shot log, which is handed over instead. The configuration is restored
+    /// exactly as on a cancel, and only then retargeted -- the restore would otherwise overwrite
+    /// the retarget.
+    async fn handle_routine_takeover(&mut self) {
+        let Some(routine) = self.current_routine.take() else {
+            // A press that raced the routine's own end, most likely.
+            log_warn!("No routine to take over");
+            return;
+        };
+        log_info!("Taking over routine {}; the brew continues", routine.routine_index);
+
+        let saved_config = &routine.saved_configuration;
+        self.configuration.persistent = saved_config.persistent;
+        self.configuration.ephemeral = saved_config.ephemeral;
+        self.save_persistent_configuration().await;
+        self.hand_routine_brew_to_manual().await;
+
+        self.previous_routine_step = None;
+        self.prerequisite_lost_since = None;
     }
 
 }

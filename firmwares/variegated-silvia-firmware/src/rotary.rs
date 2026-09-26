@@ -827,9 +827,22 @@ where
                         ).await;
                     }
                     UIState::RoutineExecution => {
-                        // Cancel the currently running routine
-                        self.command_sender.send(MachineCommand::CancelRoutine).await;
-                        self.status.state = UIState::Idle(IdleSubState::NoMenuItemSelected);
+                        // Take the routine over rather than cancel it: the brew carries on
+                        // under the knob, at the duty the pump is at. The way out of a
+                        // routine that has gone wrong mid-shot without losing the shot; the
+                        // knob down to zero, or the brew switch, still ends it.
+                        //
+                        // Seeded here rather than by the auto-entry below, which needs an edge
+                        // into brewing that a takeover does not have -- and which would open
+                        // at zero duty if it fired.
+                        let measured = self
+                            .current_status
+                            .get_group_status(SingleGroup.as_index())
+                            .map(FreeBrewMeasurements::from_group_status)
+                            .unwrap_or_default();
+                        self.status.free_brew = FreeBrewState::for_takeover(&measured);
+                        self.command_sender.send(MachineCommand::TakeOverRoutine).await;
+                        self.status.state = UIState::ManualBrew;
                     }
                     _ => {
                         self.status.state = UIState::Idle(IdleSubState::NoMenuItemSelected);

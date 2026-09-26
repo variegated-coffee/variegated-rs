@@ -388,6 +388,21 @@ pub enum MachineCommand {
     ///
     /// Not persisted.
     SetServiceAction(Option<crate::service_action::ServiceAction>),
+
+    /// Detach the running routine and hand its brew to manual control, without stopping it.
+    ///
+    /// **Appended, not inserted**, for the reason [`Self::ControlScaleTimer`] gives above.
+    ///
+    /// The way out of a routine that has gone wrong mid-shot, where [`Self::CancelRoutine`]
+    /// would end the shot. The group goes to [`GroupBrewControlMode::FixedDutyCycle`] at the
+    /// duty the pump is being driven at, so nothing moves at the handover. The routine's
+    /// `finally` does not run -- it is there to end the brew -- and the configuration the routine
+    /// changed is restored as on a cancel. The shot log carries on and closes when the brew
+    /// stops.
+    ///
+    /// A no-op when no routine is running, which is what a press racing a routine's own end
+    /// finds.
+    TakeOverRoutine,
 }
 
 impl MachineCommand {
@@ -470,6 +485,7 @@ impl MachineCommand {
             MachineCommand::SetAllowContinueOnEmptyTank(_) => "SetAllowContinueOnEmptyTank",
             MachineCommand::SetTankConfiguration(_, _) => "SetTankConfiguration",
             MachineCommand::SetServiceAction(_) => "SetServiceAction",
+            MachineCommand::TakeOverRoutine => "TakeOverRoutine",
         }
     }
 }
@@ -564,6 +580,7 @@ impl defmt::Format for MachineCommand {
                 defmt::write!(f, "SetTankConfiguration({}, {:?})", index, config)
             }
             MachineCommand::SetServiceAction(action) => defmt::write!(f, "SetServiceAction({:?})", action),
+            MachineCommand::TakeOverRoutine => defmt::write!(f, "TakeOverRoutine"),
         }
     }
 }

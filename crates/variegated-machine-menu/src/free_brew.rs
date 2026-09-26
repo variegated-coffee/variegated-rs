@@ -172,6 +172,24 @@ impl FreeBrewState {
         }
     }
 
+    /// Seed for a routine being taken over mid-shot: fixed duty, at the duty the pump is at.
+    ///
+    /// The panel's half of `MachineCommand::TakeOverRoutine`, and it has to agree with the
+    /// controller's: both read the duty the pump was actually given, and neither snaps it, so
+    /// the screen opens on the number the pump is running at. [`Self::sync_from`] would put 37%
+    /// on the 5% grid as 35, which is the one thing a takeover must not do to the shot. Steps
+    /// from here are ordinary 5% steps, off-grid until the operator lands on a bound.
+    ///
+    /// The other two targets are synced as usual, so cycling on to pressure or flow afterwards
+    /// is as bumpless as it is from any other free brew.
+    pub fn for_takeover(measured: &FreeBrewMeasurements) -> Self {
+        let mut state = Self::default();
+        state.sync_from(measured);
+        state.mode = GroupBrewControlMode::FixedDutyCycle;
+        state.duty_cycle = measured.duty_cycle;
+        state
+    }
+
     /// The mode being dialled.
     pub fn mode(&self) -> GroupBrewControlMode {
         self.mode
@@ -465,6 +483,42 @@ mod tests {
         state.duty_cycle = DutyCycleType::new(60);
         state.adjust(true);
         assert_eq!(state.value(), 65.0);
+    }
+
+    #[test]
+    fn a_takeover_opens_on_the_pumps_own_duty_unsnapped() {
+        // 37% is off the 5% grid. `sync_from` would make it 35 and the pump would drop the
+        // moment the first command went out.
+        let state = FreeBrewState::for_takeover(&measurements(37, Some(6.3), Some(1.9)));
+
+        assert_eq!(state.mode(), GroupBrewControlMode::FixedDutyCycle);
+        assert_eq!(state.value(), 37.0);
+        assert_eq!(
+            state.to_command(),
+            (
+                GroupBrewControlMode::FixedDutyCycle,
+                Some(GroupBrewControlTargetValuesUpdate {
+                    duty_cycle: Some(DutyCycleType::new(37)),
+                    ..Default::default()
+                })
+            )
+        );
+    }
+
+    #[test]
+    fn a_takeover_syncs_the_other_targets_for_a_later_mode_change() {
+        let mut state = FreeBrewState::for_takeover(&measurements(37, Some(6.3), Some(1.9)));
+
+        state.advance_mode();
+        assert_eq!(state.mode(), GroupBrewControlMode::Pressure);
+        assert_eq!(state.value(), 6.5, "pressure was not synced to its grid");
+    }
+
+    #[test]
+    fn a_takeover_steps_from_where_it_opened() {
+        let mut state = FreeBrewState::for_takeover(&measurements(37, None, None));
+        state.adjust(true);
+        assert_eq!(state.value(), 42.0);
     }
 
     #[test]

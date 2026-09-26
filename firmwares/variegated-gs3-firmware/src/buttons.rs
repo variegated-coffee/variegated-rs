@@ -22,15 +22,17 @@
 //! |---|---|---|---|---|---|---|---|
 //! | **Idle** | Routine 0 | Routine 1 | Routine 2 | Routine 3 | Brew | Water | Power |
 //! | **Brewing** | `-` **target** | `+` **target** | Select **= next mode** | Return **= stop** | **stop** | -- | -- |
-//! | **Routine running** | `-` | `+` | Select | Return **= cancel** | -- | -- | -- |
+//! | **Routine running** | `-` | `+` | Select **= take over** | Return **= cancel** | -- | -- | -- |
 //! | **Standby / Off** | `-` | `+` | Select | Return | -- | -- | Power |
 //! | **Menu open** | `-` | `+` | Select | Return | -- | -- | -- |
 //!
 //! The dashes outside the idle row are that vocabulary having **nothing to act on**, not a
-//! hole in the capture. On the routine and resting screens `-`, `+` and Select reach a screen
-//! with no rows and no value, so they do nothing; Return is the one those screens give a
-//! meaning. That is why the dial's Return also stops a brew and cancels a routine, without a
-//! line of code that knows a dial exists.
+//! hole in the capture. On the routine and resting screens `-` and `+` reach a screen with no
+//! rows and no value, so they do nothing; Return is the one those screens give a meaning, and
+//! the routine screen gives Select one too -- it takes the routine's brew over as a free brew,
+//! at the duty the pump is at, without stopping it. That is why the dial's Return also stops a
+//! brew and cancels a routine, and its Activate takes one over, without a line of code that
+//! knows a dial exists.
 //!
 //! **The brewing screen is a free brew's control surface**, and reads the whole vocabulary:
 //! `-` and `+` dial the pump target, Select advances the control mode — duty cycle, pressure,
@@ -1076,6 +1078,22 @@ impl ButtonEventHandler {
             (DisplayMode::RoutineExecution, InputCommand::Return) => {
                 defmt::info!("Return on the routine screen - cancelling the routine");
                 vec![MachineCommand::CancelRoutine]
+            }
+            // Select takes a routine over: the brew carries on, on the brewing screen, at the
+            // duty the pump is at. The way out of a routine that has gone wrong mid-shot
+            // without losing the shot.
+            //
+            // The free brew is seeded here, because `update_status` seeds it only on the edge
+            // into brewing and a takeover has none -- the group was brewing throughout. The
+            // screen itself follows the next status, once the controller has dropped the
+            // routine.
+            (DisplayMode::RoutineExecution, InputCommand::Activate) => {
+                self.free_brew = FreeBrewState::for_takeover(&self.free_brew_measurements);
+                defmt::info!(
+                    "Select on the routine screen - taking over at {}%",
+                    self.free_brew.value()
+                );
+                vec![MachineCommand::TakeOverRoutine]
             }
             _ => vec![],
         }
