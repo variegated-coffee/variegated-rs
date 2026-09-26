@@ -761,6 +761,9 @@ where
                 if self.menu_open() {
                     self.drive_menu(MenuIntent::Activate).await;
                     self.ui_status_sender.send(self.status.clone()).await;
+                    // The button's debounce, the same lockout as at the end of this arm:
+                    // the next falling edge is not waited for until it has passed.
+                    Timer::after_millis(300).await;
                     continue;
                 }
 
