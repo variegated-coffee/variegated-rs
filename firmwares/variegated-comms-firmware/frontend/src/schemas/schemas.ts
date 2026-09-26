@@ -1028,7 +1028,8 @@ export const MachineCommandSchema = enumType('MachineCommand', {
   SetPreventStartOnEmptyTank: newtypeVariant('SetPreventStartOnEmptyTank', bool()),
   SetAllowContinueOnEmptyTank: newtypeVariant('SetAllowContinueOnEmptyTank', bool()),
   SetTankConfiguration: tupleVariant('SetTankConfiguration', u8(), TankConfigurationSchema),
-  SetServiceAction: newtypeVariant('SetServiceAction', option(ServiceActionSchema))
+  SetServiceAction: newtypeVariant('SetServiceAction', option(ServiceActionSchema)),
+  TakeOverRoutine: unitVariant('TakeOverRoutine')
 });
 
 export const QueryOutcomeSchema = enumType('QueryOutcome', {
