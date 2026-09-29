@@ -117,13 +117,16 @@ async fn fetch_menu_data(
 
     match fetch {
         crate::menu::MenuFetch::Routines => {
-            let definition = state.machine_definition;
             let peripherals = state.status.peripheral_status.clone();
+            let capabilities = variegated_menu_content::capabilities::MachineCapabilities::new(
+                state.machine_definition,
+                &peripherals,
+            );
             let mut guard = repository.lock().await;
             state.menu_routines = Some(variegated_machine_menu::routine_rows(
                 guard.iterate_routines_with_indices().await,
                 crate::menu::LIST_FUNCTION_ROUTINES,
-                |routine| crate::menu::routine_runnable(routine, definition, &peripherals),
+                |routine| capabilities.routine_runnable(routine),
             ));
         }
         crate::menu::MenuFetch::Routine(index) => {

@@ -138,7 +138,8 @@ pub struct DisplayState {
     ///
     /// `None` until the first menu fetch populates it from `MACHINE_DEFINITION_REF`; that
     /// global is behind an async mutex and `menu_data` is sync, so it is latched at the one
-    /// point that is already async. `None` reads as runnable -- see `menu::routine_runnable`.
+    /// point that is already async. `None` reads as runnable -- see
+    /// `variegated_menu_content::capabilities`.
     pub machine_definition: Option<&'static variegated_controller_types::MachineDefinition>,
     /// The routine whose parameter screen is open, and which one it is.
     ///
@@ -253,48 +254,27 @@ impl DisplayState {
 
     /// What the menu needs in order to have rows, as this task has it cached.
     pub fn menu_data(&self) -> crate::menu::MenuData<'_> {
-        let routine = self.menu_routine.as_ref().and_then(|(_, routine)| routine.as_ref());
-        crate::menu::MenuData {
+        // Recomputed per frame from the live status rather than cached with the routine, so a
+        // scale that drops while a screen is open greys what depends on it. Cheap: a handful of
+        // map lookups over at most sixteen peripherals.
+        let capabilities = variegated_menu_content::capabilities::MachineCapabilities::new(
+            self.machine_definition,
+            &self.status.peripheral_status,
+        );
+        let lists = variegated_menu_content::capabilities::MenuLists {
             routines: self.menu_routines.as_ref(),
-            routine,
-            // The edited values come over the watch rather than from the repository: they are
-            // the one part of a parameter screen that no renderer could derive.
-            values: self.menu.state.values(),
-            // Recomputed per frame from the live status rather than cached with the routine,
-            // so a scale that drops while the parameter screen is open greys the Run row.
-            // Cheap: a handful of map lookups over at most sixteen peripherals.
-            routine_runnable: routine.is_none_or(|r| {
-                crate::menu::routine_runnable(
-                    r,
-                    self.machine_definition,
-                    &self.status.peripheral_status,
-                )
-            }),
-            // Live for the same reason `routine_runnable` is: a scale can be switched off
-            // while the submenu is open, and the calibration rows have to grey when it is.
-            scale_calibration: crate::menu::scale_calibration(
-                self.machine_definition,
-                &self.status.peripheral_status,
-            ),
-            scale_present: crate::menu::scale_present(
-                self.machine_definition,
-                &self.status.peripheral_status,
-            ),
-            // Not live, like `scale_timer` below: a machine does not grow a tank while it runs,
-            // so this is a fact about the fitted hardware rather than about its liveness.
-            tank_present: self.machine_definition.is_some_and(crate::menu::tank_present),
-            // Not live, for the tank's reason.
-            service: self
-                .machine_definition
-                .map(crate::menu::service_capabilities)
-                .unwrap_or_default(),
-            // Not live, unlike the two above: whether the fitted scale *has* a timer cannot
-            // change while the machine runs, only whether it is answering can.
-            scale_timer: crate::menu::scale_timer(self.machine_definition),
-            bluetooth: self.bluetooth.as_ref(),
+            routine: self.menu_routine.as_ref().and_then(|(_, routine)| routine.as_ref()),
             schedules: self.schedules.as_ref(),
-            brew_target_unit: crate::menu::brew_target_unit(&self.menu_config()),
-        }
+            bluetooth: self.bluetooth.as_ref(),
+        };
+        // The edited values come over the watch rather than from the repository: they are the
+        // one part of a parameter screen that no renderer could derive.
+        crate::menu::MenuData::assemble(
+            lists,
+            self.menu.state.values(),
+            &capabilities,
+            &self.menu_config(),
+        )
     }
 
     /// What this task still has to fetch for the open menu. See `menu::pending_fetch`.

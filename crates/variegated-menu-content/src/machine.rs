@@ -24,8 +24,9 @@
 //! into a thing a test asserts.
 
 use variegated_controller_types::panel::PanelOrigin;
-use variegated_controller_types::{MachineCommand, RoutineIndex};
-use variegated_machine_menu::{ParameterValues, ScheduleChange};
+use variegated_controller_types::routines::core::Routine;
+use variegated_controller_types::{MachineCommand, RoutineIndex, ShotAnnotationKey};
+use variegated_machine_menu::{parameter_adjustable, ParameterValues, ScheduleChange};
 
 use crate::profile::{EditorAction, MenuProfile};
 use crate::rows::{geometry_for, resolve, rows, RowRef};
@@ -268,6 +269,39 @@ impl MenuMachine {
         if let Some(MenuId::EditParameter { position: editing, .. }) = self.top() {
             if editing as usize == position {
                 self.editor = Some(editor);
+            }
+        }
+    }
+
+    /// Seed the parameters of a routine the host has just fetched: its defaults, and the
+    /// pending dose in any parameter linked to it.
+    ///
+    /// That is what makes "capture a dose, then open the routine" show the captured dose rather
+    /// than the default. `None` for a routine that has gone -- deleted over HTTP while its
+    /// screen was open -- leaves nothing seeded, which is the honest rendering of it.
+    pub fn seed_routine(&mut self, routine: Option<&Routine>, dose: Option<f32>) {
+        self.values = routine.map(ParameterValues::from_defaults).unwrap_or_default();
+        if let (Some(routine), Some(dose)) = (routine, dose) {
+            self.apply_dose(routine, dose);
+        }
+    }
+
+    /// Write a dose into every parameter of `routine` linked to it.
+    ///
+    /// For a dose captured while the screen is already open, as well as at seeding. The host
+    /// calls this on a *change* of dose, not on its presence: a `Status` carries the same dose
+    /// ten times a second, and re-applying it would make a hand-dialled value uneditable.
+    ///
+    /// Positional, because `ParameterValues` is: the position in `routine.parameters()`, not
+    /// `RoutineParameter::index`. Confusing the two has been a real bug before.
+    pub fn apply_dose(&mut self, routine: &Routine, dose: f32) {
+        for (position, parameter) in routine.parameters().iter().enumerate() {
+            if parameter.linked_attribute.as_ref() == Some(&ShotAnnotationKey::DoseWeight) {
+                self.set_parameter(
+                    position,
+                    dose,
+                    EditorState::Number(parameter_adjustable(parameter, dose)),
+                );
             }
         }
     }

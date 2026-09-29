@@ -766,6 +766,18 @@ pub fn pending_fetch(
     }
 }
 
+/// Whether the open menu needs the schedule list, given whether the caller already holds it.
+///
+/// The three screens that read it, and only while it has not been fetched: the list is held
+/// until the menu closes, so a schedule added from the web is picked up on the next entry.
+pub fn needs_schedules(menu: Option<MenuId>, held: bool) -> bool {
+    !held
+        && matches!(
+            menu,
+            Some(MenuId::Schedules) | Some(MenuId::ScheduleItem(_)) | Some(MenuId::EditScheduleTime(_))
+        )
+}
+
 /// One row of a menu, resolved.
 ///
 /// Looking a row up once and then asking it for its label, its value and its action is what

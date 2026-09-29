@@ -159,8 +159,8 @@ use variegated_buttons::{
 use crate::StatusSubscriber;
 use crate::display_state::DisplayMode;
 use crate::menu::{
-    self, EditorState, MenuContext, MenuData, MenuFetch, MenuId, MenuSender, MenuSnapshot,
-    WifiRequest, LIST_FUNCTION_ROUTINES,
+    self, MenuContext, MenuData, MenuFetch, MenuId, MenuSender, MenuSnapshot, WifiRequest,
+    LIST_FUNCTION_ROUTINES,
 };
 use variegated_menu_content::machine::{
     MenuEffect, MenuIntent, MenuMachine, PanelSetting,
@@ -198,8 +198,8 @@ use variegated_controller_types::panel::{PanelDataPoints, PanelOrigin};
 // The panel origin's store is reached through the trait, like every other settings store.
 use variegated_controller_lib::settings::SettingsStorage;
 use variegated_machine_menu::{
-    apply_schedule_change, parameter_adjustable, routine_rows, schedule_rows, FreeBrewMeasurements,
-    FreeBrewState, ParameterValues, RoutineRows, ScheduleChange,
+    apply_schedule_change, routine_rows, schedule_rows, FreeBrewMeasurements, FreeBrewState,
+    RoutineRows, ScheduleChange,
 };
 
 /// Button indices for routine control (buttons 0-3)
@@ -704,7 +704,11 @@ impl ButtonEventHandler {
     #[cfg(feature = "eyespi-hmi")]
     fn function_available(&self, slot: usize) -> bool {
         self.function_prerequisites[slot].as_ref().is_some_and(|prerequisites| {
-            menu::prerequisites_runnable(prerequisites, self.machine_definition, &self.peripheral_status)
+            variegated_menu_content::capabilities::MachineCapabilities::new(
+                self.machine_definition,
+                &self.peripheral_status,
+            )
+            .prerequisites_met(prerequisites)
         })
     }
 
@@ -758,36 +762,8 @@ impl ButtonEventHandler {
     /// `None` for a routine that has gone -- deleted over HTTP while its screen was open.
     /// The screen then has no rows at all, which is the honest rendering of it.
     pub fn provide_routine(&mut self, index: RoutineIndex, routine: Option<Routine>) {
-        self.menu
-            .seed_values(routine.as_ref().map(ParameterValues::from_defaults).unwrap_or_default());
-        if let Some(routine) = routine.as_ref() {
-            self.apply_pending_dose(routine);
-        }
+        self.menu.seed_routine(routine.as_ref(), self.pending_dose);
         self.routine = Some((index, routine));
-    }
-
-    /// Write the pending dose into every parameter linked to it.
-    ///
-    /// Positional, because `ParameterValues` is: the position in `routine.parameters()`, not
-    /// `RoutineParameter::index`. Confusing the two has been a real bug here before.
-    fn apply_pending_dose(&mut self, routine: &Routine) {
-        let Some(dose) = self.pending_dose else { return };
-
-        for (position, parameter) in routine.parameters().iter().enumerate() {
-            if parameter.linked_attribute.as_ref()
-                == Some(&variegated_controller_types::ShotAnnotationKey::DoseWeight)
-            {
-                // An editor open on this very parameter is reset too, and the menu decides
-                // whether one is: last change wins, and a capture is the later change, so
-                // leaving the editor showing the old number would mean confirming it silently
-                // undid the capture.
-                self.menu.set_parameter(
-                    position,
-                    dose,
-                    EditorState::Number(parameter_adjustable(parameter, dose)),
-                );
-            }
-        }
     }
 
     /// Drop everything fetched for a menu that is no longer open.
@@ -806,13 +782,7 @@ impl ButtonEventHandler {
 
     /// Whether a schedule menu is open and its list has not been fetched.
     fn needs_schedules(&self) -> bool {
-        self.schedules.is_none()
-            && matches!(
-                self.menu.top(),
-                Some(MenuId::Schedules)
-                    | Some(MenuId::ScheduleItem(_))
-                    | Some(MenuId::EditScheduleTime(_))
-            )
+        variegated_menu_content::tree::needs_schedules(self.menu.top(), self.schedules.is_some())
     }
 
     /// Hand the fetched schedule list over, and tell the displays.
@@ -956,8 +926,8 @@ impl ButtonEventHandler {
         let dose = status.pending_shot_annotations.dose_weight();
         if dose != self.pending_dose {
             self.pending_dose = dose;
-            if let Some(routine) = self.routine.as_ref().and_then(|(_, r)| r.clone()) {
-                self.apply_pending_dose(&routine);
+            if let (Some(dose), Some((_, Some(routine)))) = (dose, self.routine.as_ref()) {
+                self.menu.apply_dose(routine, dose);
             }
         }
 
@@ -1350,43 +1320,17 @@ impl ButtonEventHandler {
     fn drive_menu(&mut self, intent: MenuIntent) -> Vec<MachineCommand> {
         let outcome = {
             let Self { menu, routines, routine, .. } = self;
-            let routine_ref = routine.as_ref().and_then(|(_, r)| r.as_ref());
-            let data = MenuData {
+            let capabilities = variegated_menu_content::capabilities::MachineCapabilities::new(
+                self.machine_definition,
+                &self.peripheral_status,
+            );
+            let lists = variegated_menu_content::capabilities::MenuLists {
                 routines: routines.as_ref(),
-                routine: routine_ref,
-                values: menu.values(),
-                // Live, not latched with the routine: a scale can drop while the parameter
-                // screen is open, and the Run row has to grey when it does.
-                routine_runnable: routine_ref.is_none_or(|r| {
-                    crate::menu::routine_runnable(
-                        r,
-                        self.machine_definition,
-                        &self.peripheral_status,
-                    )
-                }),
-                // Live for the same reason: a scale switched off while the Scale submenu is
-                // open has to grey its calibration rows.
-                scale_calibration: crate::menu::scale_calibration(
-                    self.machine_definition,
-                    &self.peripheral_status,
-                ),
-                scale_present: crate::menu::scale_present(
-                    self.machine_definition,
-                    &self.peripheral_status,
-                ),
-                // Not live -- see the note at the display task's matching call.
-                scale_timer: crate::menu::scale_timer(self.machine_definition),
-                bluetooth: self.bluetooth.as_ref(),
+                routine: routine.as_ref().and_then(|(_, r)| r.as_ref()),
                 schedules: self.schedules.as_ref(),
-                brew_target_unit: crate::menu::brew_target_unit(&self.menu_config),
-                // Not live, like `scale_timer`: a machine does not grow a tank while it runs.
-                tank_present: self.machine_definition.is_some_and(crate::menu::tank_present),
-                // Not live either, for the same reason.
-                service: self
-                    .machine_definition
-                    .map(crate::menu::service_capabilities)
-                    .unwrap_or_default(),
+                bluetooth: self.bluetooth.as_ref(),
             };
+            let data = MenuData::assemble(lists, menu.values(), &capabilities, &self.menu_config);
             menu.handle(intent, &data, &self.menu_context, &PANEL)
         };
 
@@ -1875,13 +1819,16 @@ pub async fn button_controller_task(
         // brew button must not queue behind one.
         match handler.pending_fetch() {
             Some(MenuFetch::Routines) => {
-                let definition = handler.machine_definition;
                 let peripherals = handler.peripheral_status.clone();
+                let capabilities = variegated_menu_content::capabilities::MachineCapabilities::new(
+                    handler.machine_definition,
+                    &peripherals,
+                );
                 let mut repository = routine_repository.lock().await;
                 let rows = routine_rows(
                     repository.iterate_routines_with_indices().await,
                     LIST_FUNCTION_ROUTINES,
-                    |routine| crate::menu::routine_runnable(routine, definition, &peripherals),
+                    |routine| capabilities.routine_runnable(routine),
                 );
                 handler.provide_routines(rows);
             }

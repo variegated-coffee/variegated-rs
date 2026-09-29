@@ -5836,6 +5836,7 @@ dependencies = [
  "variegated-controller-types",
  "variegated-machine-menu",
  "variegated-menu",
+ "variegated-routine-prerequisites",
 ]
 
 [[package]]

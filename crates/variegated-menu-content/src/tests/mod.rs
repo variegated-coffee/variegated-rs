@@ -17,7 +17,7 @@
 //! caller thinks -- so a suite with a single well-populated `MenuData` would pass while
 //! testing none of them.
 
-mod fixtures;
+pub(crate) mod fixtures;
 mod labels;
 mod machine;
 mod rows;

@@ -1,11 +1,12 @@
-//! What this firmware adds to the shared menu tree: a clock, two channels, and the answers
-//! to four questions only `variegated-controller-lib` can give.
+//! What this firmware adds to the shared menu tree: a clock and two channels.
 //!
 //! The tree itself — which menus exist, what is on them, and what activating a row does —
 //! moved to [`variegated_menu_content`], because neither firmware crate can host a test
 //! binary: both set `test = false` and depend on `embassy-rp`, so a menu written here is
-//! verified by pressing buttons on a machine. Everything below is what could not go with it,
-//! and each of the three groups is here for a different reason.
+//! verified by pressing buttons on a machine. So did the capability answers the menu needs --
+//! whether a routine can run, whether the scale calibrates -- which are
+//! [`variegated_menu_content::capabilities`] now. Everything below is what could not go with
+//! them, and each of the two groups is here for a different reason.
 //!
 //! - **[`Notice`] and [`WifiRequest`] carry an `embassy_time::Instant`.** A host test binary
 //!   linking `embassy-time` without a driver fails on `_embassy_time_now`, which is the same
@@ -13,42 +14,25 @@
 //!   deadlines rather than arithmetic, so there is nothing to gain by making them portable.
 //! - **The `Watch` aliases and [`MenuConfigSnapshot`] carry embassy-sync**, and name this
 //!   firmware's own mutex and receiver count.
-//! - **The four capability wrappers reach into `variegated-controller-lib`**, whose
-//!   unconditional `embassy-time` would drag those same providers into the menu crate's test
-//!   binary for the sake of two function calls. They are the boundary the plan described:
-//!   they take `variegated-controller-types` values, ask `routine_prerequisites` and
-//!   [`variegated_menu_content::scale_calibration`], and hand `MenuData` the answers — which
-//!   is exactly what `MenuData` received before.
 //!
 //! The re-exports below exist so `buttons.rs` and both renderers keep saying `crate::menu::`.
-//! That is deliberate for this change and not forever: it is what makes the move reviewable
-//! as a move, with no call site edited in the same commit.
 
-// Named rather than a glob. A `pub use ...::tree::*` was what made the lift reviewable as a
-// move -- no call site edited in the same commit -- but it leaves the crate's whole surface
-// reachable as `crate::menu::`, where a firmware-local item of the same name would shadow it
-// silently. Naming them means that collision is a compile error, and it says which half of
+// Named rather than a glob. A `pub use ...::tree::*` leaves the crate's whole surface reachable
+// as `crate::menu::`, where a firmware-local item of the same name would shadow it silently.
+// Naming them means that collision is a compile error, and it says which half of
 // `crate::menu::` is this machine's and which is borrowed.
-pub use variegated_menu_content::scale_calibration::ScaleCalibration;
-// A plain re-export rather than one of the capability wrappers below, and the difference is
-// where the answer comes from. Those four wrap `variegated-controller-lib`, whose unconditional
-// `embassy-time` would drag its providers into the menu crate's test binary; this one needs only
-// a `MachineDefinition`, which is a `variegated-controller-types` value the menu crate already
-// takes. So there is nothing to wrap -- only a name to keep saying `crate::menu::`.
-pub use variegated_menu_content::water::tank_present;
-pub use variegated_menu_content::service::{service_capabilities, service_readouts, LevelState};
+pub use variegated_menu_content::service::{service_readouts, LevelState};
 #[cfg(feature = "character-display")]
 pub use variegated_menu_content::service::lcd_readout_row;
 pub use variegated_menu_content::tree::{
-    brew_target_unit, pending_fetch, EditorState, MenuConfig, MenuContext, MenuData, MenuFetch,
-    MenuId, MenuKind, MenuValue, LIST_FUNCTION_ROUTINES, MENU_VISIBLE_ROWS,
+    pending_fetch, EditorState, MenuConfig, MenuContext, MenuData, MenuFetch, MenuId, MenuKind,
+    MenuValue, LIST_FUNCTION_ROUTINES, MENU_VISIBLE_ROWS,
 };
 
 use embassy_time::{Duration, Instant};
 use variegated_controller_lib::command::shot::RefusalReason;
 use variegated_controller_types::bluetooth::BluetoothPeripheralList;
 use variegated_controller_types::panel::{PanelDataPoints, PanelOrigin};
-use variegated_controller_types::routines::core::Routine;
 use variegated_controller_types::ImprovState;
 use variegated_machine_menu::ScheduleRows;
 
@@ -65,105 +49,6 @@ use variegated_machine_menu::ScheduleRows;
 /// of this firing is nil. Five seconds rather than the ten a pure failsafe would use, at
 /// Magnus's call: the recovery is worth more here than the margin.
 const WIFI_REQUEST_TIMEOUT_MS: u64 = 5_000;
-
-/// Whether the machine can currently satisfy a routine's prerequisites.
-///
-/// Wraps `variegated_controller_lib::routine_prerequisites` so both places that build a
-/// routine list -- the button task and the display task -- ask the same question the same
-/// way, and so that neither has to remember the `None`-definition case.
-///
-/// `definition` is `None` only before boot has finished populating it. Answering "runnable"
-/// there is deliberate: the controller's own backstop still refuses anything that really
-/// cannot run, and greying every routine on a machine that is merely still starting up
-/// would be a worse lie than the momentary opposite.
-pub fn routine_runnable(
-    routine: &Routine,
-    definition: Option<&variegated_controller_types::MachineDefinition>,
-    peripherals: &variegated_controller_types::PeripheralStatus,
-) -> bool {
-    prerequisites_runnable(&routine.prerequisites, definition, peripherals)
-}
-
-/// [`routine_runnable`] for a routine of which only the prerequisites are kept.
-///
-/// The EyeSPI HMI board's function-button lights ask this of the four function slots on every
-/// status update, and holding four whole routines on the button task to ask it would cost
-/// their steps and parameters for the sake of a short list.
-pub fn prerequisites_runnable(
-    prerequisites: &[variegated_controller_lib::routine::RoutinePrerequisite],
-    definition: Option<&variegated_controller_types::MachineDefinition>,
-    peripherals: &variegated_controller_types::PeripheralStatus,
-) -> bool {
-    let Some(definition) = definition else { return true };
-    variegated_controller_lib::routine_prerequisites::prerequisites_satisfied(
-        prerequisites,
-        definition,
-        peripherals,
-    )
-}
-
-/// Whether this machine's scale can be calibrated, and whether it can be right now.
-///
-/// Wraps [`variegated_menu_content::scale_calibration`] for the same reason
-/// [`routine_runnable`] wraps its own module: both places that build the Scale submenu ask
-/// the same question the same way, and neither has to remember the `None`-definition case.
-///
-/// **`None` here means `Unsupported`, unlike `routine_runnable`'s optimistic default.** A
-/// definition arrives before any menu can be opened, so this is a boot-time transient; and
-/// the two directions of being wrong are not symmetrical. Guessing "supported" would draw
-/// two rows and then remove them, moving the selection under the user's finger. Guessing
-/// "unsupported" only delays their appearance.
-pub fn scale_calibration(
-    definition: Option<&variegated_controller_types::MachineDefinition>,
-    peripherals: &variegated_controller_types::PeripheralStatus,
-) -> ScaleCalibration {
-    let Some(definition) = definition else { return ScaleCalibration::Unsupported };
-    variegated_menu_content::scale_calibration::scale_calibration(definition, peripherals)
-}
-
-/// Whether any scale is currently answering, for [`MenuData::scale_present`].
-///
-/// The same question `routine_prerequisites` asks of a routine that needs a weight, asked
-/// the same way -- so the `Tare` row and a brew-by-weight routine cannot disagree about
-/// whether this machine can weigh anything right now.
-///
-/// `None` definition greys the row, matching [`scale_calibration`]'s choice and for the same
-/// reason: a definition arrives before any menu can be opened, and greying briefly is a
-/// smaller lie than offering an action that will silently do nothing.
-///
-/// Note that the button task latches its definition only while a menu is open, so on the
-/// single iteration a menu opens it can still hold `None` while the renderers already have
-/// one. That costs a frame of greying, and cannot cost a row: this answer feeds a row's
-/// *value*, never [`row_count`].
-pub fn scale_present(
-    definition: Option<&variegated_controller_types::MachineDefinition>,
-    peripherals: &variegated_controller_types::PeripheralStatus,
-) -> bool {
-    let Some(definition) = definition else { return false };
-    variegated_controller_lib::routine_prerequisites::capability_available(
-        variegated_controller_types::SensorCapability::Weight,
-        definition,
-        peripherals,
-    )
-}
-
-/// Whether the fitted scale has a timer, for [`MenuData::scale_timer`].
-///
-/// Wraps [`variegated_menu_content::scale_calibration::scale_timer_supported`] for the reason
-/// [`scale_calibration`] is wrapped: both list builders must ask it the same way, and neither
-/// should have to remember the `None`-definition case.
-///
-/// A `None` definition answers **false**, which is the opposite of what [`routine_runnable`]
-/// does with one and deliberately so. Answering "runnable" optimistically costs a refusal from
-/// the controller's own backstop; answering "has a timer" optimistically would put a row in a
-/// list, and the list's *length* is the thing three call sites resolve a selection index
-/// against. A row that appears once the definition lands is a cursor that moves under the
-/// user's finger. The definition arrives within a second or two of boot.
-pub fn scale_timer(
-    definition: Option<&variegated_controller_types::MachineDefinition>,
-) -> bool {
-    definition.is_some_and(variegated_menu_content::scale_calibration::scale_timer_supported)
-}
 
 /// How far the panel's trim may travel: the panel's size minus its window's.
 ///

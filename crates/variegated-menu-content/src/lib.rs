@@ -46,6 +46,7 @@ extern crate std;
 #[cfg(test)]
 mod tests;
 
+pub mod capabilities;
 pub mod machine;
 pub mod profile;
 pub mod rows;

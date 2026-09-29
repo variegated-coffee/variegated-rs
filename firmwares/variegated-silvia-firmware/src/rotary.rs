@@ -15,15 +15,13 @@ use variegated_controller_types::{
 };
 use crate::{RoutineRepository, StatusSubscriber, ConfigurationSubscriber};
 use variegated_machine_menu::{
-    apply_schedule_change, parameter_adjustable, routine_rows, schedule_rows,
-    FreeBrewMeasurements, FreeBrewState, ParameterValues, RoutineRows, ScheduleChange,
-    ScheduleRows,
+    apply_schedule_change, routine_rows, schedule_rows, FreeBrewMeasurements, FreeBrewState,
+    ParameterValues, RoutineRows, ScheduleChange, ScheduleRows,
 };
+use variegated_menu_content::capabilities::{MachineCapabilities, MenuLists};
 use variegated_menu_content::machine::{MenuEffect, MenuIntent, MenuMachine};
-use variegated_menu_content::scale_calibration::{scale_calibration, scale_timer_supported};
 use variegated_menu_content::tree::{
-    EditorState, ExternalScreen, MenuConfig, MenuContext, MenuData, MenuFetch, MenuId,
-    ScaleCalibration,
+    ExternalScreen, MenuConfig, MenuContext, MenuData, MenuFetch, MenuId,
 };
 use variegated_menu_content::{MenuProfile, OwnedMenuScreen};
 use variegated_controller_types::SingleGroupControllerGroups::SingleGroup;
@@ -374,30 +372,24 @@ where
             match fetch {
                 MenuFetch::Routines => {
                     let mut repo = self.routine_repository.lock().await;
-                    let status = &self.current_status;
-                    let definition = self.machine_definition;
+                    let capabilities = MachineCapabilities::new(
+                        self.machine_definition,
+                        &self.current_status.peripheral_status,
+                    );
                     self.menu_routines = Some(routine_rows(
                         repo.iterate_routines_with_indices().await,
                         variegated_menu_content::tree::LIST_FUNCTION_ROUTINES,
-                        |routine| {
-                            definition.is_none_or(|definition| {
-                                variegated_controller_lib::routine_prerequisites::prerequisites_satisfied(
-                                    &routine.prerequisites,
-                                    definition,
-                                    &status.peripheral_status,
-                                )
-                            })
-                        },
+                        |routine| capabilities.routine_runnable(routine),
                     ));
                 }
                 MenuFetch::Routine(index) => {
                     let mut repo = self.routine_repository.lock().await;
                     let routine = repo.get_routine(index).await.cloned();
                     drop(repo);
-                    if let Some(routine) = routine.as_ref() {
-                        self.menu.seed_values(ParameterValues::from_defaults(routine));
-                        self.apply_pending_dose(routine);
-                    }
+                    self.menu.seed_routine(
+                        routine.as_ref(),
+                        self.current_status.pending_shot_annotations.dose_weight(),
+                    );
                     self.menu_routine = Some((index, routine));
                 }
             }
@@ -407,39 +399,16 @@ where
         // sides fetching a sparse-indexed list is two chances to disagree about its length.
         // Here there is only one side, so it is simply fetched -- but for the same reason it
         // is fetched *once* and held, rather than rebuilt per frame.
-        let wants_schedules = matches!(
+        if variegated_menu_content::tree::needs_schedules(
             self.menu.top(),
-            Some(MenuId::Schedules) | Some(MenuId::ScheduleItem(_)) | Some(MenuId::EditScheduleTime(_))
-        );
-        if wants_schedules && self.menu_schedules.is_none() {
+            self.menu_schedules.is_some(),
+        ) {
             let mut store = self.schedule_store.lock().await;
             // With indices: the storage index is what `UpdateScheduleItem` names, and it is
             // sparse -- `add_schedule` fills holes left by `remove_schedule` -- so a row's
             // position in the list is not the index it is stored under.
             self.menu_schedules =
                 Some(schedule_rows(store.iterate_schedules_with_indices().await));
-        }
-    }
-
-    /// Write the pending dose into every parameter linked to it.
-    ///
-    /// Positional, because `ParameterValues` is: the position in `routine.parameters()`, not
-    /// `RoutineParameter::index`.
-    fn apply_pending_dose(&mut self, routine: &Routine) {
-        let Some(dose) = self.current_status.pending_shot_annotations.dose_weight() else {
-            return;
-        };
-
-        for (position, parameter) in routine.parameters().iter().enumerate() {
-            if parameter.linked_attribute.as_ref()
-                == Some(&variegated_controller_types::ShotAnnotationKey::DoseWeight)
-            {
-                self.menu.set_parameter(
-                    position,
-                    dose,
-                    EditorState::Number(parameter_adjustable(parameter, dose)),
-                );
-            }
         }
     }
 
@@ -459,52 +428,14 @@ where
         status: &'d Status,
         definition: Option<&'static MachineDefinition>,
     ) -> MenuData<'d> {
-        let peripherals = &status.peripheral_status;
-        MenuData {
+        let capabilities = MachineCapabilities::new(definition, &status.peripheral_status);
+        let lists = MenuLists {
             routines,
             routine,
-            values,
-            // Live, not latched with the routine: a scale can drop while the parameter screen
-            // is open, and the Run row has to grey when it does.
-            routine_runnable: routine.is_none_or(|r| {
-                definition.is_none_or(|definition| {
-                    variegated_controller_lib::routine_prerequisites::prerequisites_satisfied(
-                        &r.prerequisites,
-                        definition,
-                        peripherals,
-                    )
-                })
-            }),
-            // `None` definition reads as `Unsupported`, which hides the two calibration rows
-            // rather than offering them and taking them away -- the GS3 makes the same choice
-            // for the same reason, and it is the answer that cannot move a cursor.
-            scale_calibration: definition.map_or(ScaleCalibration::Unsupported, |definition| {
-                scale_calibration(definition, peripherals)
-            }),
-            scale_present: definition.is_some_and(|definition| {
-                variegated_controller_lib::routine_prerequisites::capability_available(
-                    variegated_controller_types::SensorCapability::Weight,
-                    definition,
-                    peripherals,
-                )
-            }),
-            scale_timer: definition.is_some_and(scale_timer_supported),
-            bluetooth: configuration.map(|c| &c.bluetooth_peripherals),
             schedules,
-            brew_target_unit: variegated_menu_content::tree::brew_target_unit(
-                &Self::menu_config(configuration),
-            ),
-            // A `None` definition reads as *no tank*, for the reason `scale_calibration` above
-            // gives: hiding the rows is the answer that cannot offer something and then take it
-            // away under the cursor. This machine has no tank in any case, so the `Water`
-            // submenu never appears on it.
-            tank_present: definition.is_some_and(variegated_menu_content::tank_present),
-            // `None` reads as nothing fitted, for the same reason. This machine has neither a
-            // fill solenoid nor a tea solenoid, so only brew fill and brew valve appear.
-            service: definition
-                .map(variegated_menu_content::service_capabilities)
-                .unwrap_or_default(),
-        }
+            bluetooth: configuration.map(|c| &c.bluetooth_peripherals),
+        };
+        MenuData::assemble(lists, values, &capabilities, &Self::menu_config(configuration))
     }
 
     /// What the menu reads out of `Configuration`.

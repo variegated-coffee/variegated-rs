@@ -804,3 +804,79 @@ fn holding_return_elsewhere_does_nothing() {
         assert_eq!(machine.top(), Some(menu));
     }
 }
+
+/// A routine whose second parameter is the dose: `[time, dose]`.
+fn dosed_routine() -> variegated_controller_types::routines::core::Routine {
+    use alloc::string::ToString;
+    use variegated_controller_types::routines::core::{Routine, RoutineType};
+    use variegated_controller_types::routines::parameters::{ParameterUnit, RoutineParameter};
+    use variegated_controller_types::ShotAnnotationKey;
+
+    let parameter = |index: u8, unit, linked| RoutineParameter {
+        index,
+        name: "p".to_string(),
+        default: 1.0,
+        unit: Some(unit),
+        linked_attribute: linked,
+    };
+    Routine::new(
+        RoutineType::UserDefined,
+        "Dosed".to_string(),
+        alloc::vec![
+            parameter(0, ParameterUnit::Seconds, None),
+            parameter(1, ParameterUnit::Grams, Some(ShotAnnotationKey::DoseWeight)),
+        ],
+        alloc::vec![],
+        alloc::vec![],
+    )
+}
+
+/// "Capture a dose, then open the routine" shows the captured dose, not the default -- and only
+/// in the parameter linked to it.
+#[test]
+fn a_fetched_routine_is_seeded_from_its_defaults_and_the_pending_dose() {
+    let routine = dosed_routine();
+
+    let mut machine = MenuMachine::closed();
+    machine.seed_routine(Some(&routine), Some(18.5));
+    assert_eq!(machine.values().get(0), Some(1.0));
+    assert_eq!(machine.values().get(1), Some(18.5));
+
+    let mut machine = MenuMachine::closed();
+    machine.seed_routine(Some(&routine), None);
+    assert_eq!(machine.values().get(1), Some(1.0), "no dose captured: the default stands");
+
+    // A routine that has gone: nothing to seed, and nothing left from the last one.
+    machine.seed_routine(None, Some(18.5));
+    assert!(machine.values().is_empty());
+}
+
+/// A dose captured while the dose's own editor is open moves the editor too: last change wins,
+/// and confirming the old number would silently undo the capture.
+#[test]
+fn a_dose_captured_under_an_open_editor_resets_it() {
+    let routine = dosed_routine();
+    let index = variegated_controller_types::routines::parameters::RoutineIndex::Custom(0);
+
+    let mut machine = MenuMachine::closed();
+    machine.handle_open(MenuId::EditParameter { routine: index, position: 1 });
+    machine.seed_routine(Some(&routine), None);
+    machine.apply_dose(&routine, 20.0);
+
+    assert_eq!(machine.values().get(1), Some(20.0));
+    let editor = machine.editor().and_then(crate::tree::EditorState::number);
+    assert_eq!(editor.map(|editor| editor.value()), Some(20.0));
+}
+
+/// The three schedule screens read the list; nothing else asks for it, and it is fetched once.
+#[test]
+fn only_the_schedule_screens_need_the_schedule_list() {
+    use crate::tree::needs_schedules;
+
+    for menu in [MenuId::Schedules, MenuId::ScheduleItem(3), MenuId::EditScheduleTime(3)] {
+        assert!(needs_schedules(Some(menu), false), "{menu:?}");
+        assert!(!needs_schedules(Some(menu), true), "{menu:?}: already held");
+    }
+    assert!(!needs_schedules(Some(MenuId::Settings), false));
+    assert!(!needs_schedules(None, false));
+}
