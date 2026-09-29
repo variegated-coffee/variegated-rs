@@ -734,10 +734,9 @@ where
                         self.status.free_brew.adjust(increment);
 
                         // Send command to update the group brew control target
-                        let (mode, values) = self.status.free_brew.to_command();
-                        self.command_sender.send(
-                            MachineCommand::SetGroupBrewControlTarget(SingleGroup.as_index(), mode, values)
-                        ).await;
+                        self.command_sender
+                            .send(self.status.free_brew.group_command(SingleGroup.as_index()))
+                            .await;
                     }
                     _ => {}
                 }
@@ -812,10 +811,9 @@ where
                         self.status.free_brew.advance_mode();
 
                         // Send command to update the group brew control target with new mode
-                        let (mode, values) = self.status.free_brew.to_command();
-                        self.command_sender.send(
-                            MachineCommand::SetGroupBrewControlTarget(SingleGroup.as_index(), mode, values)
-                        ).await;
+                        self.command_sender
+                            .send(self.status.free_brew.group_command(SingleGroup.as_index()))
+                            .await;
                     }
                     UIState::RoutineExecution => {
                         // Cancel the currently running routine
@@ -851,10 +849,9 @@ where
                         self.status.free_brew = FreeBrewState::default();
 
                         // Set group control target to safe default (duty cycle 0 = Off)
-                        let (mode, values) = self.status.free_brew.to_command();
-                        self.command_sender.send(
-                            MachineCommand::SetGroupBrewControlTarget(SingleGroup.as_index(), mode, values)
-                        ).await;
+                        self.command_sender
+                            .send(self.status.free_brew.group_command(SingleGroup.as_index()))
+                            .await;
                         
                         self.ui_status_sender.send(self.status.clone()).await;
                     }

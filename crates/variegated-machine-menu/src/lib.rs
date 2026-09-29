@@ -36,6 +36,7 @@ mod listing;
 mod parameters;
 mod rows;
 mod schedule;
+mod steam_valve;
 mod temperature;
 
 pub use brew::{
@@ -59,5 +60,6 @@ pub use schedule::{
     TimeEdit, TimeField, MAX_MENU_SCHEDULES, MINUTE_STEP, SCHEDULE_LABEL_LEN,
     SCHEDULE_RECURRENCE_LEN, TIME_TEXT_LEN,
 };
+pub use steam_valve::SteamValveStep;
 pub use temperature::{boiler_temperature_adjustable, BOILER_TEMPERATURE_STEP};
 

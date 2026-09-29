@@ -295,6 +295,13 @@ impl FreeBrewState {
         (self.mode, Some(update))
     }
 
+    /// [`Self::to_command`], addressed to `group`: the command both panels send on every
+    /// adjustment and every mode change.
+    pub fn group_command(&self, group: variegated_controller_types::GroupIndex) -> variegated_controller_types::MachineCommand {
+        let (mode, values) = self.to_command();
+        variegated_controller_types::MachineCommand::SetGroupBrewControlTarget(group, mode, values)
+    }
+
     /// Whether the current mode's target is zero, i.e. whether the pump is being asked for
     /// nothing.
     pub fn is_at_zero(&self) -> bool {
@@ -346,6 +353,29 @@ mod tests {
             pressure,
             input_flow_rate: flow,
         }
+    }
+
+    #[test]
+    fn the_group_command_carries_the_mode_and_its_target_to_that_group() {
+        use variegated_controller_types::MachineCommand;
+
+        // At rest the state is at zero, which is the pump off -- the command both panels send
+        // first, and the one that ends a shot when the knob is dialled all the way down.
+        let state = FreeBrewState::default();
+        assert!(matches!(
+            state.group_command(0),
+            MachineCommand::SetGroupBrewControlTarget(0, GroupBrewControlMode::Off, None)
+        ));
+
+        let mut state = FreeBrewState::default();
+        state.adjust(true);
+        let (mode, values) = state.to_command();
+        let MachineCommand::SetGroupBrewControlTarget(group, sent_mode, sent_values) =
+            state.group_command(3)
+        else {
+            panic!("a free brew only ever sends its group's control target");
+        };
+        assert_eq!((group, sent_mode, sent_values), (3, mode, values));
     }
 
     #[test]

@@ -423,53 +423,6 @@ fn screen_action(screen: DisplayMode, command: InputCommand) -> ScreenAction {
 // Event Handling
 // ============================================================================
 
-#[cfg(feature = "pwm-steam-valve")]
-#[derive(Debug, Clone, Copy, PartialEq, defmt::Format)]
-enum SteamValveState {
-    Off,
-    Low,      // 25%
-    Medium,   // 50%
-    High,     // 75%
-    Full,     // 100%
-}
-
-#[cfg(feature = "pwm-steam-valve")]
-impl SteamValveState {
-    fn next(&self) -> Self {
-        match self {
-            Self::Off => Self::Low,
-            Self::Low => Self::Medium,
-            Self::Medium => Self::High,
-            Self::High => Self::Full,
-            Self::Full => Self::Off,
-        }
-    }
-
-    fn to_valve_openness(&self) -> u8 {
-        match self {
-            Self::Off => 0,
-            Self::Low => 25,
-            Self::Medium => 50,
-            Self::High => 75,
-            Self::Full => 100,
-        }
-    }
-
-    fn from_valve_openness(openness: u8, is_steaming: bool) -> Self {
-        if !is_steaming || openness == 0 {
-            Self::Off
-        } else if openness <= 25 {
-            Self::Low
-        } else if openness <= 50 {
-            Self::Medium
-        } else if openness <= 75 {
-            Self::High
-        } else {
-            Self::Full
-        }
-    }
-}
-
 /// Button event handler - translates events to machine commands
 /// Maintains machine state for toggle behavior
 pub struct ButtonEventHandler {
@@ -479,7 +432,7 @@ pub struct ButtonEventHandler {
     water_dispensing_active: bool,
     /// Steam valve state
     #[cfg(feature = "pwm-steam-valve")]
-    steam_valve_state: SteamValveState,
+    steam_valve_state: variegated_machine_menu::SteamValveStep,
     /// Current routine execution state (from status subscription)
     routine_executing: bool,
     /// Which pump control mode a free brew is being driven in, and the target dialled into
@@ -662,7 +615,7 @@ impl ButtonEventHandler {
             brewing_active: false,
             water_dispensing_active: false,
             #[cfg(feature = "pwm-steam-valve")]
-            steam_valve_state: SteamValveState::Off,
+            steam_valve_state: variegated_machine_menu::SteamValveStep::Off,
             routine_executing: false,
             free_brew: FreeBrewState::default(),
             free_brew_measurements: FreeBrewMeasurements::default(),
@@ -987,8 +940,8 @@ impl ButtonEventHandler {
         #[cfg(feature = "pwm-steam-valve")]
         {
             self.steam_valve_state = status.get_steam_wand_status(0)
-                .map(|steam| SteamValveState::from_valve_openness(steam.valve_openness, steam.is_steaming))
-                .unwrap_or(SteamValveState::Off);
+                .map(|steam| variegated_machine_menu::SteamValveStep::from_status(steam.valve_openness, steam.is_steaming))
+                .unwrap_or_default();
         }
 
         // Update routine execution state from status
@@ -1314,12 +1267,7 @@ impl ButtonEventHandler {
     }
 
     fn free_brew_command(&self) -> Vec<MachineCommand> {
-        let (mode, values) = self.free_brew.to_command();
-        vec![MachineCommand::SetGroupBrewControlTarget(
-            SingleGroupControllerGroups::SingleGroup.as_index(),
-            mode,
-            values,
-        )]
+        vec![self.free_brew.group_command(SingleGroupControllerGroups::SingleGroup.as_index())]
     }
 
     /// Handle a button event and return the appropriate machine command
@@ -1614,15 +1562,7 @@ impl ButtonEventHandler {
         defmt::info!("Steam button pressed - cycling to: {:?}", next_state);
 
         self.steam_valve_state = next_state;
-
-        if matches!(next_state, SteamValveState::Off) {
-            vec![MachineCommand::StopSteaming(0)]
-        } else {
-            vec![
-                MachineCommand::StartSteaming(0),
-                MachineCommand::SetSteamValveOpenness(0, next_state.to_valve_openness())
-            ]
-        }
+        next_state.commands(0)
     }
 
     /// Fire the long holds.
