@@ -287,3 +287,29 @@ fn the_service_rows_follow_the_fitted_actuators() {
         }
     }
 }
+
+/// The screen's trim and its data points are the GS3's TFT. On a panel without them the rows
+/// would do nothing, so they are not offered -- and the rest of Settings keeps its rows.
+#[test]
+fn the_panels_own_settings_are_offered_only_where_there_is_a_panel_to_set() {
+    let shape = shapes().swap_remove(0);
+    let data = shape.data();
+    let kinds = |profile: &MenuProfile| -> alloc::vec::Vec<MenuItemKind> {
+        rows(MenuId::Settings, &data, profile)
+            .iter()
+            .filter_map(|reference| match crate::rows::resolve(*reference, MenuId::Settings, &data) {
+                Some(crate::tree::MenuRow::Item(item)) => Some(item.kind),
+                _ => None,
+            })
+            .collect()
+    };
+    let panel_own = [MenuItemKind::OpenDisplay, MenuItemKind::PanelOriginX, MenuItemKind::PanelOriginY];
+
+    let gs3 = kinds(&MenuProfile::GS3);
+    let silvia = kinds(&MenuProfile::for_machine(Machine::Silvia));
+    for kind in panel_own {
+        assert!(gs3.contains(&kind), "{kind:?} missing on the GS3");
+        assert!(!silvia.contains(&kind), "{kind:?} offered on the Silvia");
+    }
+    assert_eq!(silvia.len() + panel_own.len(), gs3.len(), "nothing else should have gone");
+}

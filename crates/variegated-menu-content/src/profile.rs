@@ -129,6 +129,18 @@ pub struct MenuProfile {
     /// Return. That needs both [`Self::back_control`] and [`Self::holds`], and a panel of
     /// buttons worth testing -- the GS3's. The Silvia has an encoder and a push.
     pub button_test: bool,
+    /// Whether the panel announces refusals: a brew refused on an empty tank, a dose refused
+    /// with nothing on the scale. The Silvia's display has no vocabulary for them.
+    pub notices: bool,
+    /// Whether the panel has settings of its own -- the screen's trim and which data points
+    /// the routine screen draws. Both are the GS3's TFT; elsewhere their rows would do nothing,
+    /// so they are not offered.
+    pub panel_settings: bool,
+    /// Whether the panel's buttons are lit, and the host works out what each shows.
+    pub button_lights: bool,
+    /// Whether a button cycles a PWM steam valve. The GS3's carrier has one on board; whether
+    /// the valve is fitted is the firmware's build, whether the panel uses the button is this.
+    pub steam_valve_button: bool,
 }
 
 impl MenuProfile {
@@ -157,6 +169,10 @@ impl MenuProfile {
                 number_editor_back: EditorAction::Cancel,
                 hints: true,
                 button_test: true,
+                notices: true,
+                panel_settings: true,
+                button_lights: true,
+                steam_valve_button: true,
             },
             Machine::Silvia => Self {
                 machine,
@@ -171,6 +187,10 @@ impl MenuProfile {
                 number_editor_back: EditorAction::Cancel,
                 hints: false,
                 button_test: false,
+                notices: false,
+                panel_settings: false,
+                button_lights: false,
+                steam_valve_button: false,
             },
         }
     }

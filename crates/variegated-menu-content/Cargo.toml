@@ -18,6 +18,8 @@ heapless.workspace = true
 variegated-controller-types = { version = "0.1.0", path = "../variegated-controller-types", default-features = false }
 variegated-machine-menu = { version = "0.1.0", path = "../variegated-machine-menu" }
 variegated-menu = { version = "0.1.0", path = "../variegated-menu" }
+# The button panel's recognizer types and its hold timer, for the panel host.
+variegated-buttons = { version = "0.1.0", path = "../variegated-buttons" }
 # The routine-prerequisite predicate, out of `variegated-controller-lib` precisely so this crate
 # can ask it without that crate's `embassy-time` in its test binary.
 variegated-routine-prerequisites = { version = "0.1.0", path = "../variegated-routine-prerequisites" }
@@ -29,5 +31,6 @@ defmt = [
     "variegated-controller-types/defmt",
     "variegated-machine-menu/defmt",
     "variegated-menu/defmt",
+    "variegated-buttons/defmt",
     "heapless/defmt",
 ]

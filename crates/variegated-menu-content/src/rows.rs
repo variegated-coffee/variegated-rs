@@ -204,6 +204,14 @@ fn offered(kind: MenuItemKind, data: &MenuData, profile: &MenuProfile) -> bool {
     if kind == MenuItemKind::OpenButtonTest {
         return profile.button_test;
     }
+    // Also the panel's: the trim and the data points are one display's, and on a panel without
+    // them the rows would do nothing.
+    if matches!(
+        kind,
+        MenuItemKind::OpenDisplay | MenuItemKind::PanelOriginX | MenuItemKind::PanelOriginY
+    ) {
+        return profile.panel_settings;
+    }
     if kind.is_calibration() {
         return data.scale_calibration.is_offered();
     }

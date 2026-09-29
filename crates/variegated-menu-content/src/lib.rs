@@ -35,10 +35,8 @@
 #![no_std]
 #![warn(missing_docs)]
 
-// The library needs neither, but `Routine` is built from a `String` and a `Vec`, so any test
-// that walks a routine screen needs an allocator. Only under `cfg(test)`, so the crate stays
-// allocator-free in both firmwares.
-#[cfg(test)]
+// The panel host returns its commands as a `Vec` and keeps a fetched `Routine`, which owns a
+// `String` and `Vec`s. Both firmwares have an allocator; the menu itself still allocates nothing.
 extern crate alloc;
 #[cfg(test)]
 extern crate std;
@@ -48,6 +46,7 @@ mod tests;
 
 pub mod capabilities;
 pub mod machine;
+pub mod panel;
 pub mod profile;
 pub mod rows;
 pub mod scale_calibration;
