@@ -301,6 +301,9 @@ impl GraphicalDisplayState {
             Some(EditorView::Time(time)) => {
                 return self.render_menu_time_editor(display, &time);
             }
+            None if screen.kind == menu::MenuKind::ButtonTest => {
+                return self.render_menu_button_test(display, &f, menu_separator_y, menu_hint_y);
+            }
             None if screen.kind != menu::MenuKind::List => return Ok(()),
             None => {}
         }
@@ -491,6 +494,72 @@ impl GraphicalDisplayState {
             .render_aligned(
                 format_args!("{}", hint),
                 Point::new(f.centre_x, menu_hint_y),
+                VerticalPosition::Top,
+                HorizontalAlignment::Center,
+                FontColor::Transparent(palette::INK_FAINT),
+                display,
+            )
+            .ok();
+
+        Ok(())
+    }
+
+    /// The button test: one cell per panel button, filled while it reads down.
+    ///
+    /// Raw, as the button task samples it, so a contact that chatters flickers here. The title
+    /// is already drawn by the caller.
+    fn render_menu_button_test<D>(
+        &self,
+        display: &mut D,
+        f: &Frame,
+        separator_y: i32,
+        hint_y: i32,
+    ) -> Result<(), D::Error>
+    where
+        D: DrawTarget<Color = Rgb565>,
+    {
+        const BUTTONS: i32 = 6;
+        const CELL: i32 = 58;
+        const GAP: i32 = 8;
+        let first_x = f.x + (EFFECTIVE_WIDTH - (BUTTONS * CELL + (BUTTONS - 1) * GAP)) / 2;
+        let cell_y = separator_y + 7;
+
+        Line::new(Point::new(f.x, separator_y), Point::new(f.x + EFFECTIVE_WIDTH - 1, separator_y))
+            .into_styled(PrimitiveStyleBuilder::new().stroke_color(palette::HAIRLINE).stroke_width(1).build())
+            .draw(display)
+            .ok();
+
+        let pressed = self.shared_state.menu.buttons.bits();
+        for button in 0..BUTTONS {
+            let down = pressed & (1 << button) != 0;
+            let x = first_x + button * (CELL + GAP);
+            let style = if down {
+                PrimitiveStyleBuilder::new().fill_color(palette::INK).build()
+            } else {
+                PrimitiveStyleBuilder::new().stroke_color(palette::INK_FAINT).stroke_width(1).build()
+            };
+            Rectangle::new(Point::new(x, cell_y), Size::new(CELL as u32, CELL as u32))
+                .into_styled(style)
+                .draw(display)
+                .ok();
+            type_scale::ANSWER
+                .font()
+                .render_aligned(
+                    format_args!("{}", button + 1),
+                    Point::new(x + CELL / 2, cell_y + CELL / 2),
+                    VerticalPosition::Center,
+                    HorizontalAlignment::Center,
+                    FontColor::Transparent(if down { palette::SURFACE } else { palette::INK_MUTED }),
+                    display,
+                )
+                .ok();
+        }
+
+        type_scale::LABEL
+            .font()
+            .render_aligned(
+                format_args!("Hold 4 to exit"),
+                Point::new(f.centre_x, hint_y),
                 VerticalPosition::Top,
                 HorizontalAlignment::Center,
                 FontColor::Transparent(palette::INK_FAINT),

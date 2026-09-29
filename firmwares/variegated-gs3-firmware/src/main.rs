@@ -62,7 +62,12 @@ use variegated_controller_types::wifi::StoredWifiCredentials;
 use variegated_fdc1004::{OutputRate, SuccessfulMeasurement, FDC1004};
 use variegated_hal::gpio::gpio_binary_solenoid_valve::GpioBinarySolenoidValve;
 use variegated_hal::gpio::coordinated_dual_heating_element::{CoordinatedDualHeatingElementControl, CoordinatedDualHeatingElementDevice};
-use variegated_mcp230xx::{Mcp23017, Mcp230xxConfig};
+use variegated_mcp230xx::Mcp230xxConfig;
+// The carrier's two expanders, buttons and LCD, neither of which the EyeSPI HMI build touches.
+#[cfg(not(feature = "eyespi-hmi"))]
+use variegated_mcp230xx::Mcp23017;
+#[cfg(feature = "eyespi-hmi")]
+use variegated_mcp230xx::Mcp23008;
 use w25q32jv::W25q32jv;
 
 #[cfg(feature = "sd-card-storage")]
@@ -81,6 +86,9 @@ use variegated_controller_lib::shot_log_storage::{
 use embassy_sync::channel::Sender;
 
 mod display_state;
+// The carrier's LCD expander, which the EyeSPI HMI board leaves alone -- neither driven nor
+// parked -- so nothing in this module is reachable there.
+#[cfg(not(feature = "eyespi-hmi"))]
 mod lcd_pins;
 #[cfg(feature = "character-display")]
 mod mcp23017_hd44780;
@@ -89,6 +97,8 @@ mod buttons;
 mod menu;
 #[cfg(feature = "pwm-leds")]
 mod led_controller;
+#[cfg(feature = "eyespi-hmi")]
+mod hmi_leds;
 mod backlight_controller;
 mod ads_measurement_coordinator;
 
@@ -101,6 +111,8 @@ use display::graphical_display_task;
 use buttons::button_controller_task;
 #[cfg(feature = "pwm-leds")]
 use led_controller::led_controller_task;
+#[cfg(feature = "eyespi-hmi")]
+use hmi_leds::hmi_led_task;
 #[cfg(feature = "tft-display")]
 use backlight_controller::{backlight_task, BacklightPeripherals};
 use ads_measurement_coordinator::Ads124S08MeasurementCoordinator;
@@ -124,10 +136,12 @@ use variegated_hal::external_sensor::belka::{BelkaDevice, BelkaUpdate, BelkaStat
 use variegated_hal::scale::bluetooth::{
     BluetoothScale, BluetoothScaleController, BluetoothScaleStatusProvider, BluetoothScaleUpdate,
 };
+// The EyeSPI HMI board leaves the carrier's TLC59108 alone entirely, so it names none of it.
+#[cfg(not(feature = "eyespi-hmi"))]
 use variegated_tlc59108::{GroupMode, IrefConfig, Tlc59108Config};
 // Only the build that parks the LEDs names a state for them; the animated build sets
 // them from `led_controller`.
-#[cfg(not(feature = "pwm-leds"))]
+#[cfg(not(any(feature = "pwm-leds", feature = "eyespi-hmi")))]
 use variegated_tlc59108::LedState;
 use variegated_comms::esp_transceiver_main;
 use variegated_controller_lib::external_sensor_dispatcher::CommsDeviceDispatcher;
@@ -229,6 +243,31 @@ pub const BLUETOOTH_INPUT_DEVICE_PERIPHERAL_ID: u16 = 0xBA1D;
 compile_error!(
     "features `gravity` and `bluetooth-group-1-scale` are mutually exclusive: both publish \
      to the group's weight watch, and the group has only one scale. Pick one."
+);
+
+// The EyeSPI HMI board takes over the panel, and the carrier's own panel parts stay on the
+// board untouched -- neither initialised nor parked. Each of these features drives one of
+// them, so combining it with `eyespi-hmi` would talk to hardware this build means to leave
+// alone. `eyespi-hmi` is in the default set: a build with any of these needs
+// `--no-default-features` and the rest of the set spelled out, as `scripts/build-firmware.sh`
+// does.
+#[cfg(all(feature = "eyespi-hmi", feature = "pwm-leds"))]
+compile_error!(
+    "`eyespi-hmi` and `pwm-leds` are mutually exclusive: the HMI board lights the buttons \
+     itself, and the carrier's TLC59108 is left alone. Build with --no-default-features."
+);
+#[cfg(all(feature = "eyespi-hmi", feature = "character-display"))]
+compile_error!(
+    "`eyespi-hmi` and `character-display` are mutually exclusive: the carrier's LCD \
+     expander is left alone under the HMI board. Build with --no-default-features."
+);
+// Not a hardware conflict so much as a lost button: `pwm-steam-valve` reads the carrier's
+// on-board button as bit 7 of the carrier's button expander, which this build never reads.
+#[cfg(all(feature = "eyespi-hmi", feature = "pwm-steam-valve"))]
+compile_error!(
+    "`eyespi-hmi` and `pwm-steam-valve` are mutually exclusive: the steam valve's on-board \
+     button is on the carrier's button expander, which the HMI board replaces. Build with \
+     --no-default-features."
 );
 
 /// Whichever scale this build's group actually has, for consumers that care about "the
@@ -440,7 +479,18 @@ struct SettingsFlashPeripherals {
     pin_cs: Peri<'static, ()>,
 }
 
+/// The pin the button expander's interrupt arrives on: the carrier's MCP23017 on PIN_20, or
+/// with `eyespi-hmi` the HMI board's MCP23008 on EYESPI_INT. One struct for both, bound to
+/// whichever board-config section this build reads, because everything downstream of it is
+/// the same wire doing the same job.
+#[cfg(not(feature = "eyespi-hmi"))]
 #[variegated_board_cfg::board_cfg("button_mux_peripherals")]
+struct ButtonMuxPeripherals {
+    pin_interrupt: Peri<'static, ()>,
+}
+
+#[cfg(feature = "eyespi-hmi")]
+#[variegated_board_cfg::board_cfg("eyespi_hmi_peripherals")]
 struct ButtonMuxPeripherals {
     pin_interrupt: Peri<'static, ()>,
 }
@@ -1120,7 +1170,10 @@ fn main() -> ! {
     let mechanism_p = mechanism_peripherals!(p);
     let internal_i2c_p = internal_i2c_bus_peripherals!(p);
     let qwiic_i2c_p = qwiic_i2c_bus_peripherals!(p);
+    #[cfg(not(feature = "eyespi-hmi"))]
     let button_mux_p = button_mux_peripherals!(p);
+    #[cfg(feature = "eyespi-hmi")]
+    let button_mux_p = eyespi_hmi_peripherals!(p);
     let flash_p = settings_flash_peripherals!(p);
     let watchdog_p = watchdog_peripherals!(p);
     let pulse_counter_pio_p = pulse_counter_pio_peripherals!(p);
@@ -2573,33 +2626,58 @@ async fn main_task(
 
     let button_interrupt = Input::new(button_mux_p.pin_interrupt, Pull::Up);
 
-    // Initialize MCP23017 for button control
-    let mcp23017_dev = I2cDevice::new(internal_i2c_bus);
-    let btn_mcp23017_config = Mcp230xxConfig {
-        address: 0x20, // Default MCP23017 address
-        sequential_operation: true,
-        mirror_interrupts: false,
-        interrupt_active_high: false,
-        interrupt_open_drain: false,
+    // The button expander: the carrier's MCP23017 at 0x20 on the internal bus, or the EyeSPI
+    // HMI board's MCP23008 at 0x20 on the Qwiic bus. Either way the buttons are pins 0-5 of
+    // port A, active low; `buttons::button_set_from_port_a` knows which order they are in.
+    #[cfg(not(feature = "eyespi-hmi"))]
+    let mut button_expander = {
+        let mcp23017_dev = I2cDevice::new(internal_i2c_bus);
+        let btn_mcp23017_config = Mcp230xxConfig {
+            address: 0x20, // Default MCP23017 address
+            sequential_operation: true,
+            mirror_interrupts: false,
+            interrupt_active_high: false,
+            interrupt_open_drain: false,
+        };
+        let mut btn_mcp23017 = Mcp23017::new(mcp23017_dev, Delay, btn_mcp23017_config);
+        btn_mcp23017.init().await.unwrap();
+        btn_mcp23017
     };
-    let mut btn_mcp23017 = Mcp23017::new(mcp23017_dev, Delay, btn_mcp23017_config);
-    btn_mcp23017.init().await.unwrap();
+    #[cfg(feature = "eyespi-hmi")]
+    let mut button_expander = {
+        let mcp23008_dev = I2cDevice::new(qwiic_i2c_bus);
+        let mcp23008_config = Mcp230xxConfig {
+            address: 0x20,
+            sequential_operation: true,
+            // Ignored: the MCP23008 has one port and one INT pin.
+            mirror_interrupts: false,
+            interrupt_active_high: false,
+            // Open-drain: INT crosses a connector to a pin the RP2350 pulls up itself, and an
+            // open-drain output cannot fight anything else that ends up on that line.
+            interrupt_open_drain: true,
+        };
+        let mut mcp23008 = Mcp23008::new(mcp23008_dev, Delay, mcp23008_config);
+        mcp23008.init().await.unwrap();
+        mcp23008
+    };
 
-    btn_mcp23017.set_pin_pullup(0, true).await.unwrap();
-    btn_mcp23017.set_pin_pullup(1, true).await.unwrap();
-    btn_mcp23017.set_pin_pullup(2, true).await.unwrap();
-    btn_mcp23017.set_pin_pullup(3, true).await.unwrap();
-    btn_mcp23017.set_pin_pullup(4, true).await.unwrap();
-    btn_mcp23017.set_pin_pullup(5, true).await.unwrap();
+    for pin in 0..=5 {
+        button_expander.set_pin_pullup(pin, true).await.unwrap();
+    }
 
+    // The carrier's TLC59108. The EyeSPI HMI board leaves it alone entirely -- not even
+    // parked -- so every step below is gated.
+    #[cfg(not(feature = "eyespi-hmi"))]
     let tlc_dev = I2cDevice::new(internal_i2c_bus);
 
+    #[cfg(not(feature = "eyespi-hmi"))]
     let iref_config = IrefConfig {
         current_multiplier: false,
         voltage_subband: true,
         current_control: 58,
     };
 
+    #[cfg(not(feature = "eyespi-hmi"))]
     let tlc_config = Tlc59108Config {
         address: 0x40, // Default TLC59108 address
         output_change_on_ack: false,
@@ -2608,7 +2686,9 @@ async fn main_task(
         group_frequency: 0,
         iref_config: Some(iref_config)
     };
+    #[cfg(not(feature = "eyespi-hmi"))]
     let mut tlc = variegated_tlc59108::Tlc59108::new(tlc_dev, Delay, tlc_config);
+    #[cfg(not(feature = "eyespi-hmi"))]
     tlc.init().await.unwrap();
 
     // No LED animation in this build, so drive every channel off rather than leaving the
@@ -2618,13 +2698,16 @@ async fn main_task(
     // to `Off`, which disconnects the channel from PWM entirely. Setting brightness alone
     // would leave the outputs live at zero duty, so a later glitch or a partial re-init
     // could light them.
-    #[cfg(not(feature = "pwm-leds"))]
+    #[cfg(not(any(feature = "pwm-leds", feature = "eyespi-hmi")))]
     tlc.set_all_leds(&[0u8; 8], &[LedState::Off; 8])
         .await
         .unwrap();
 
-    // Initialize MCP23017 for LCD control
+    // Initialize MCP23017 for LCD control. Left alone under the EyeSPI HMI board, like the
+    // TLC59108 above.
+    #[cfg(not(feature = "eyespi-hmi"))]
     let mcp23017_dev = I2cDevice::new(internal_i2c_bus);
+    #[cfg(not(feature = "eyespi-hmi"))]
     let lcd_mcp23017_config = Mcp230xxConfig {
         address: 0x21, // LCD MCP23017 address
         sequential_operation: true,
@@ -2632,12 +2715,14 @@ async fn main_task(
         interrupt_active_high: false,
         interrupt_open_drain: false,
     };
+    #[cfg(not(feature = "eyespi-hmi"))]
     let mut lcd_mcp23017 = Mcp23017::new(mcp23017_dev, Delay, lcd_mcp23017_config);
+    #[cfg(not(feature = "eyespi-hmi"))]
     lcd_mcp23017.init().await.unwrap();
 
-    // The expander is brought up either way -- it is on the board whether or not an LCD
-    // is plugged into it, and `init` leaves all sixteen pins as inputs. What differs is
-    // what happens to the twelve the display would use.
+    // Without the HMI board the expander is brought up either way -- it is on the board
+    // whether or not an LCD is plugged into it, and `init` leaves all sixteen pins as inputs.
+    // What differs is what happens to the twelve the display would use.
     #[cfg(feature = "character-display")]
     let lcd_device = {
         let mut device = Mcp23017HD44780Device::new(lcd_mcp23017);
@@ -2648,7 +2733,7 @@ async fn main_task(
     // No display in this build, so park its lines instead of leaving them floating.
     // Unwrapped like every other bring-up here: a failure is the I2C bus not answering,
     // which is not something this can carry on around.
-    #[cfg(not(feature = "character-display"))]
+    #[cfg(not(any(feature = "character-display", feature = "eyespi-hmi")))]
     lcd_pins::park_low(&mut lcd_mcp23017).await.unwrap();
 
     let flash_spi_dev = SpiDevice::new(spi_bus, Output::new(flash_p.pin_cs, High));
@@ -3481,7 +3566,7 @@ async fn main_task(
     let button_command_sender = command_channel.sender();
 
     // Spawn the button controller task
-    spawner.spawn(unwrap!(button_controller_task(btn_mcp23017, button_interrupt, button_command_sender, button_status_receiver, button_configuration_receiver, routine_repository_ref, schedule_store_ref, panel_origin_store_ref, panel_data_points_store_ref, MONITOR.claim(CheckinId::ButtonController), MENU_WATCH.sender(), MENU_CONFIG_WATCH.sender())));
+    spawner.spawn(unwrap!(button_controller_task(button_expander, button_interrupt, button_command_sender, button_status_receiver, button_configuration_receiver, routine_repository_ref, schedule_store_ref, panel_origin_store_ref, panel_data_points_store_ref, MONITOR.claim(CheckinId::ButtonController), MENU_WATCH.sender(), MENU_CONFIG_WATCH.sender())));
 
     // Create status subscriber for LED controller and spawn the task.
     //
@@ -3495,6 +3580,18 @@ async fn main_task(
             .expect("Failed to get LED status subscriber");
         spawner.spawn(unwrap!(led_controller_task(tlc, led_status_receiver, MONITOR.claim(CheckinId::LedController))));
     }
+
+    // The EyeSPI HMI board's button lights: an LP5813A and an LP5813B on the Qwiic bus, and
+    // the broadcast address that starts both at once. No status subscriber -- the button task
+    // decides what each light shows and publishes it on `hmi_leds::BUTTON_LIGHTS`. The same
+    // check-in slot as the TLC59108's task, which this build never spawns.
+    #[cfg(feature = "eyespi-hmi")]
+    spawner.spawn(unwrap!(hmi_led_task(
+        variegated_lp5813::Lp5813::new(I2cDevice::new(qwiic_i2c_bus), variegated_lp5813::Variant::A),
+        variegated_lp5813::Lp5813::new(I2cDevice::new(qwiic_i2c_bus), variegated_lp5813::Variant::B),
+        variegated_lp5813::Lp5813::broadcast(I2cDevice::new(qwiic_i2c_bus)),
+        MONITOR.claim(CheckinId::LedController),
+    )));
 
     // Create status and configuration subscribers for ESP transceiver and spawn the task
     let esp_status_receiver = status_channel.subscriber().expect("Failed to get ESP status subscriber");

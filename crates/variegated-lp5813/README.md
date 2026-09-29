@@ -69,6 +69,10 @@ cargo run -p variegated-lp5813-examples --bin rgb_animations
 - **One chip takes four I2C addresses**, one per 256-register page: variant A is 0x50-0x53,
   and broadcast is 0x6C-0x6F. 0x50-0x57 is also where 24-series EEPROMs, and by default the
   FDC1004, live.
+- **The reset write reports lost arbitration, and the chip has still reset.** Measured on an
+  RP2350: the chip's `chip_en` reads cleared straight afterwards and the bus is fine. `reset`
+  takes that one error from that one write as success, after reading `chip_en` back on a
+  single chip. On the broadcast address it can't read back, so it takes the error unchecked.
 - **Transfers never cross a page boundary.** The documentation doesn't say whether
   auto-increment crosses one, so the driver splits there. Only the LED_A0 and LED_D1
   animation blocks straddle a boundary.

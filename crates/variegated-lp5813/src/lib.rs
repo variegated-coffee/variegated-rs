@@ -51,7 +51,7 @@
 
 use core::fmt;
 
-use embedded_hal_async::i2c::I2c;
+use embedded_hal_async::i2c::{Error as _, ErrorKind, I2c};
 
 // `pub` for the reason `variegated-tlc59108` gives: a general LP5813 driver hands out the
 // whole register map, including the parts no method here uses.
@@ -111,6 +111,8 @@ mod sealed {
     use crate::{Channel, ChannelMask};
 
     pub trait Sealed {
+        /// Whether reads are possible: only one chip answers.
+        const READABLE: bool;
         /// The chip was just reset.
         fn after_reset(&mut self);
         /// The first channel of `mask` that cannot be lit, if any.
@@ -144,6 +146,8 @@ pub struct Device {
 pub struct Broadcast;
 
 impl sealed::Sealed for Device {
+    const READABLE: bool = true;
+
     fn after_reset(&mut self) {
         self.config = DeviceConfig::default();
         self.enabled = ChannelMask::EMPTY;
@@ -161,6 +165,8 @@ impl sealed::Sealed for Device {
 impl Target for Device {}
 
 impl sealed::Sealed for Broadcast {
+    const READABLE: bool = false;
+
     fn after_reset(&mut self) {}
 
     fn unavailable(&self, _mask: ChannelMask) -> Option<Channel> {
@@ -242,8 +248,22 @@ impl<I2C, T: Target> Lp5813<I2C, T> {
 
 impl<I2C: I2c, T: Target> Lp5813<I2C, T> {
     /// Software reset: every register returns to its reset value.
+    ///
+    /// On hardware, the write carrying the reset key reports lost arbitration -- on an RP2350,
+    /// every time -- even though the chip has reset and the bus works straight afterwards. So
+    /// that one error from this one write is taken as the reset having happened. A single chip
+    /// is then checked by reading `chip_en` back as cleared, which catches a lost reset on a
+    /// chip that was enabled; one that never was reads the same either way. The broadcast
+    /// address cannot be read, so there it is taken unchecked.
     pub async fn reset(&mut self) -> Result<(), Error<I2C::Error>> {
-        self.bus.write_byte(RESET, RESET_KEY).await?;
+        if let Err(e) = self.bus.write_byte(RESET, RESET_KEY).await {
+            if e.kind() != ErrorKind::ArbitrationLoss {
+                return Err(Error::I2c(e));
+            }
+            if T::READABLE && self.bus.read_byte(CHIP_EN).await? & chip_en::CHIP_EN != 0 {
+                return Err(Error::I2c(e));
+            }
+        }
         self.target.after_reset();
         Ok(())
     }
@@ -518,7 +538,7 @@ mod tests {
     use super::*;
     use core::convert::Infallible;
     use embassy_futures::block_on;
-    use embedded_hal_async::i2c::{ErrorType, Operation};
+    use embedded_hal_async::i2c::{ErrorKind, ErrorType, Operation};
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Access {
@@ -528,15 +548,28 @@ mod tests {
         Read(u8, u8, usize),
     }
 
+    /// What the write carrying the reset key does.
+    #[derive(Clone, Copy)]
+    enum ResetWrite {
+        /// Resets the chip and completes.
+        Clean,
+        /// Resets the chip and then reports lost arbitration, which is what the LP5813 does on
+        /// hardware.
+        ResetsThenLosesArbitration,
+        /// Reports lost arbitration without resetting anything: the write really was lost.
+        LostWithoutReset,
+    }
+
     /// A register file behind the LP5813's addressing, logging every transfer.
     struct Chip {
         regs: [u8; 0x400],
         log: Vec<Access>,
+        reset_write: ResetWrite,
     }
 
     impl Chip {
         fn new() -> Chip {
-            let mut chip = Chip { regs: [0; 0x400], log: Vec::new() };
+            let mut chip = Chip { regs: [0; 0x400], log: Vec::new(), reset_write: ResetWrite::Clean };
             chip.reset();
             chip
         }
@@ -550,21 +583,29 @@ mod tests {
     }
 
     impl ErrorType for Chip {
-        type Error = Infallible;
+        type Error = ErrorKind;
     }
 
     impl I2c for Chip {
-        async fn transaction(&mut self, address: u8, operations: &mut [Operation<'_>]) -> Result<(), Infallible> {
+        async fn transaction(&mut self, address: u8, operations: &mut [Operation<'_>]) -> Result<(), ErrorKind> {
             let page = ((address & 3) as usize) << 8;
             match operations {
                 [Operation::Write(frame)] => {
                     let reg = page | frame[0] as usize;
                     assert!(frame[0] as usize + frame.len() - 1 <= 0x100, "write crosses a page");
-                    self.regs[reg..reg + frame.len() - 1].copy_from_slice(&frame[1..]);
-                    if reg == RESET.addr() as usize && frame[1] == RESET_KEY {
-                        self.reset();
-                    }
                     self.log.push(Access::Write(address, frame.to_vec()));
+                    if reg == RESET.addr() as usize && frame[1] == RESET_KEY {
+                        match self.reset_write {
+                            ResetWrite::Clean => self.reset(),
+                            ResetWrite::ResetsThenLosesArbitration => {
+                                self.reset();
+                                return Err(ErrorKind::ArbitrationLoss);
+                            }
+                            ResetWrite::LostWithoutReset => return Err(ErrorKind::ArbitrationLoss),
+                        }
+                    } else {
+                        self.regs[reg..reg + frame.len() - 1].copy_from_slice(&frame[1..]);
+                    }
                 }
                 [Operation::Write([sub]), Operation::Read(buf)] => {
                     let reg = page | *sub as usize;
@@ -945,6 +986,37 @@ mod tests {
             }
         }
         assert!(!block_on(Lp5813::new(Other, Variant::D).probe()).unwrap());
+    }
+
+    #[test]
+    fn reset_accepts_the_arbitration_loss_its_own_key_causes() {
+        let mut chip = Chip::new();
+        chip.reset_write = ResetWrite::ResetsThenLosesArbitration;
+        let mut driver = Lp5813::new(chip, Variant::A);
+        block_on(driver.enable()).unwrap();
+        block_on(driver.reset()).unwrap();
+        // Checked, not assumed: `chip_en` is read back, and a chip that is still enabled
+        // did not reset.
+        assert_eq!(log(driver)[1..], [w(0x50, &[0x23, 0x66]), Access::Read(0x50, 0x00, 1)]);
+    }
+
+    #[test]
+    fn a_lost_reset_is_still_an_error() {
+        let mut chip = Chip::new();
+        chip.reset_write = ResetWrite::LostWithoutReset;
+        let mut driver = Lp5813::new(chip, Variant::A);
+        block_on(driver.enable()).unwrap();
+        assert_eq!(block_on(driver.reset()), Err(Error::I2c(ErrorKind::ArbitrationLoss)));
+    }
+
+    #[test]
+    fn a_broadcast_reset_accepts_the_arbitration_loss_unchecked() {
+        let mut chip = Chip::new();
+        chip.reset_write = ResetWrite::ResetsThenLosesArbitration;
+        let mut driver = Lp5813::broadcast(chip);
+        block_on(driver.reset()).unwrap();
+        // Nothing to read back from the broadcast address.
+        assert_eq!(log(driver), [w(0x6C, &[0x23, 0x66])]);
     }
 
     #[test]

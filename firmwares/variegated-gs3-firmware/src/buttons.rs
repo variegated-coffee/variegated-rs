@@ -125,10 +125,7 @@
 use alloc::vec;
 use alloc::vec::Vec;
 use defmt;
-use embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice;
 use embassy_futures::select::{select, Either};
-use embassy_rp::i2c::{Async, I2c};
-use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 use embassy_sync::channel::Sender;
 use variegated_rp235x_atomic_raw_mutex::AtomicRawMutex;
 use embassy_time::{Instant, Timer};
@@ -136,7 +133,26 @@ use variegated_controller_types::{
     InputCommand, MachineCommand, MachineMode, RoutineIndex, ScaleSelector,
     SingleGroupControllerGroups, Status,
 };
-use variegated_mcp230xx::{Mcp23017, Port, InterruptMode};
+use variegated_mcp230xx::{Port, InterruptMode};
+
+/// The expander the six buttons are read through.
+///
+/// The carrier's MCP23017 at 0x20 on the internal bus, or with `eyespi-hmi` the HMI board's
+/// MCP23008 at 0x20 on the Qwiic bus. Buttons are pins 0-5 of port A on both -- in opposite
+/// orders, which [`button_set_from_port_a`] undoes -- and every call
+/// this task makes is one the driver offers for either chip, so the chip is this alias and
+/// nothing else. An alias rather than a generic because an embassy task cannot be generic.
+#[cfg(not(feature = "eyespi-hmi"))]
+pub type ButtonExpander = variegated_mcp230xx::Mcp23017<
+    embassy_embedded_hal::shared_bus::asynch::i2c::I2cDevice<
+        'static,
+        embassy_sync::blocking_mutex::raw::NoopRawMutex,
+        embassy_rp::i2c::I2c<'static, embassy_rp::peripherals::I2C1, embassy_rp::i2c::Async>,
+    >,
+    embassy_time::Delay,
+>;
+#[cfg(feature = "eyespi-hmi")]
+pub type ButtonExpander = variegated_mcp230xx::Mcp23008<crate::QwiicI2CDevice, embassy_time::Delay>;
 use variegated_buttons::{
     ButtonEvent, ButtonEventRecognizer, ButtonSet, PRESS_AND_HOLD_THRESHOLD_MS, SETTLING_DELAY_MS,
 };
@@ -151,6 +167,8 @@ use variegated_menu_content::machine::{
 };
 use variegated_menu_content::MenuProfile;
 use variegated_menu_content::tree::ExternalScreen;
+#[cfg(feature = "eyespi-hmi")]
+use variegated_gs3_panel::lights::{self, ButtonLight, Hold, HoldPhase, Power, Scene, BUTTONS, FUNCTION_BUTTONS};
 
 /// Which panel this is, for the shared tree.
 ///
@@ -201,6 +219,21 @@ const WATER_TAP_BUTTON: usize = 5;    // Button 6 (Pin 5)
 /// learned how long the confirmation stays up should not find the refusal behaving differently.
 const NOTICE_DURATION: embassy_time::Duration = embassy_time::Duration::from_millis(5000);
 
+/// How long button 5 is held to open the menu, from finger-down. See
+/// [`ButtonEventHandler::check_long_hold`] for why these durations are what they are.
+const MENU_HOLD_MS: u64 = 1500;
+/// How long button 6 is held on the idle screen to capture the dose, from finger-down.
+const DOSE_TAG_HOLD_MS: u64 = 3000;
+/// How long after finger-down the recognizer reports a hold, and so how much of each hold
+/// above has already gone by when the handler first hears of it.
+const HOLD_EVENT_OFFSET_MS: u64 = SETTLING_DELAY_MS + PRESS_AND_HOLD_THRESHOLD_MS;
+
+/// How long a fired hold's double flash is kept on the lights. It has to outlive the screen
+/// change the hold causes -- the menu opening turns button 5 off -- and a little over the
+/// flash itself, which is four 90 ms steps.
+#[cfg(feature = "eyespi-hmi")]
+const HOLD_CONFIRM_MS: u64 = 600;
+
 const MP_PADDLE_SWITCH_BUTTON: usize = 6;
 
 const ON_BOARD_BUTTON: usize = 7;
@@ -235,7 +268,14 @@ const ACTIVE_BUTTON_MASK: u8 = 0b0011_1111;
 const ACTIVE_BUTTON_MASK: u8 = 0b1011_1111;
 
 /// Read a sample from Port A, dropping the pins this build does not act on.
+///
+/// The EyeSPI HMI board wires its buttons the other way round from the carrier: BTN_1 is on
+/// GP5 and BTN_6 on GP0. Its sample is mirrored across the six button pins here, so that
+/// everything from here on sees button n as bit n-1 on either board. GP6 and GP7 are not
+/// connected there, and read as released.
 fn button_set_from_port_a(sample: u8) -> ButtonSet {
+    #[cfg(feature = "eyespi-hmi")]
+    let sample = (sample.reverse_bits() >> 2) | 0b1100_0000;
     ButtonSet::from_active_low(sample, ACTIVE_BUTTON_MASK)
 }
 
@@ -332,6 +372,50 @@ fn resolve(screen: DisplayMode, buttons: ButtonSet) -> PanelMeaning {
         DisplayMode::RoutineExecution | DisplayMode::PowerSaveStandby | DisplayMode::Off => {
             logical_or_inert(buttons)
         }
+    }
+}
+
+/// What a machine screen does with one command of the shared vocabulary, the menu closed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScreenAction {
+    OpenMenu,
+    AdjustFreeBrew { increment: bool },
+    AdvanceFreeBrewMode,
+    StopBrew,
+    CancelRoutine,
+    Nothing,
+}
+
+/// The machine screens' reading of the shared vocabulary.
+///
+/// A table of its own, apart from [`ButtonEventHandler::apply_logical`] which carries it out,
+/// so that the question "does this button do anything here" -- which the EyeSPI HMI board's
+/// lights ask of every button on every change -- is answered by the table that decides what
+/// a press does, rather than by a second copy of it.
+fn screen_action(screen: DisplayMode, command: InputCommand) -> ScreenAction {
+    match (screen, command) {
+        // Refused when the machine is busy, which covers the two screens below -- so a dial
+        // cannot reach a menu the panel would not have opened.
+        (_, InputCommand::Menu) => ScreenAction::OpenMenu,
+        // The brewing screen drives the pump by hand: `-` and `+` dial the current mode's
+        // target, Select advances the mode. The panel's chip and `COMMAND` figure are already
+        // fed from `brew_control_target`, so these need no display work -- the readout follows
+        // the command round through the controller.
+        (DisplayMode::Brewing, InputCommand::Decrement(_)) => {
+            ScreenAction::AdjustFreeBrew { increment: false }
+        }
+        (DisplayMode::Brewing, InputCommand::Increment(_)) => {
+            ScreenAction::AdjustFreeBrew { increment: true }
+        }
+        (DisplayMode::Brewing, InputCommand::Activate) => ScreenAction::AdvanceFreeBrewMode,
+        // The brewing screen's reading of Return. Button 5 says the same thing in hardware;
+        // see `resolve`.
+        (DisplayMode::Brewing, InputCommand::Return) => ScreenAction::StopBrew,
+        // The routine screen's reading of it. This is now the *only* way to cancel from the
+        // panel: buttons 1-4 used to send `CancelRoutine` whenever one was running, and they no
+        // longer reach this screen at all. See `routine_command`.
+        (DisplayMode::RoutineExecution, InputCommand::Return) => ScreenAction::CancelRoutine,
+        _ => ScreenAction::Nothing,
     }
 }
 
@@ -522,6 +606,14 @@ pub struct ButtonEventHandler {
     /// routine 2, and a hold there has never meant anything; giving it a meaning in one mode
     /// only is what keeps it from colliding with that.
     button_3_hold_start: Option<Instant>,
+    /// When the current hold of exactly button 4 started, for leaving the button test.
+    ///
+    /// **Armed only while the button test is showing**, which takes every short press as a
+    /// button to show and so has no other way out.
+    button_4_hold_start: Option<Instant>,
+    /// The panel buttons down in the latest sample, raw -- not the recognizer's debounced
+    /// reading -- for the button test.
+    raw_buttons: ButtonSet,
     /// When the current hold of exactly button 5 started, for the menu long hold.
     button_5_hold_start: Option<Instant>,
     /// When the current hold of exactly button 6 started, for the dose-tag long hold.
@@ -546,6 +638,21 @@ pub struct ButtonEventHandler {
     /// `None` until the first menu fetch latches it from `MACHINE_DEFINITION_REF`, which is
     /// behind an async mutex where `menu_data` is sync. It never changes after boot.
     machine_definition: Option<&'static variegated_controller_types::MachineDefinition>,
+    /// Each function slot's prerequisites, or `None` for an empty slot, for the function
+    /// buttons' lights. Only the prerequisites: the lights ask whether a slot can run, and
+    /// four whole routines would be their steps and parameters held for that.
+    #[cfg(feature = "eyespi-hmi")]
+    function_prerequisites: [Option<Vec<variegated_controller_lib::routine::RoutinePrerequisite>>; FUNCTION_BUTTONS],
+    /// The `ROUTINES_GENERATION` the slots above were read at, or `None` before the first
+    /// read.
+    #[cfg(feature = "eyespi-hmi")]
+    routines_generation: Option<u32>,
+    /// Heating or ready, from the last `Status`.
+    #[cfg(feature = "eyespi-hmi")]
+    readiness: variegated_gs3_panel::view::Readiness,
+    /// A hold that just fired, and until when its button flashes to say so.
+    #[cfg(feature = "eyespi-hmi")]
+    hold_confirmed: Option<(usize, Instant)>,
 }
 
 impl ButtonEventHandler {
@@ -579,12 +686,97 @@ impl ButtonEventHandler {
             pending_command: None,
             bluetooth: None,
             button_3_hold_start: None,
+            button_4_hold_start: None,
+            raw_buttons: ButtonSet::EMPTY,
             button_5_hold_start: None,
             button_6_hold_start: None,
             pending_dose: None,
             peripheral_status: Default::default(),
             machine_definition: None,
+            #[cfg(feature = "eyespi-hmi")]
+            function_prerequisites: Default::default(),
+            #[cfg(feature = "eyespi-hmi")]
+            routines_generation: None,
+            #[cfg(feature = "eyespi-hmi")]
+            readiness: variegated_gs3_panel::view::Readiness::Ready,
+            #[cfg(feature = "eyespi-hmi")]
+            hold_confirmed: None,
         }
+    }
+
+    /// What each button's light shows now. See [`variegated_gs3_panel::lights`] for the rule;
+    /// this only resolves its inputs.
+    #[cfg(feature = "eyespi-hmi")]
+    pub fn button_lights(&self, now: Instant) -> [ButtonLight; BUTTONS] {
+        let screen = self.screen();
+        let scene = Scene {
+            power: match self.machine_mode {
+                MachineMode::On => Power::On(self.readiness),
+                MachineMode::Off | MachineMode::PowerSaveStandby => Power::Sleep,
+            },
+            idle: !self.menu.is_open() && screen == DisplayMode::Idle,
+            brewing: self.brewing_active,
+            live: core::array::from_fn(|button| self.button_is_live(button)),
+            function_available: core::array::from_fn(|slot| self.function_available(slot)),
+            hold: self.hold_light(now),
+        };
+        lights::button_lights(&scene)
+    }
+
+    /// Whether pressing `button` alone does anything on the current screen.
+    ///
+    /// Asked of the same two tables a press goes through -- [`resolve`], then
+    /// [`screen_action`] for what the shared vocabulary means here -- so that a button lit as
+    /// doing something is one that does.
+    #[cfg(feature = "eyespi-hmi")]
+    fn button_is_live(&self, button: usize) -> bool {
+        let set = ButtonSet::from_bits(1 << button);
+        // The menu reads the whole vocabulary, which is buttons 1-4; 5 and 6 mean nothing there.
+        if self.menu.is_open() {
+            return logical_for(set).is_some();
+        }
+        match resolve(self.screen(), set) {
+            PanelMeaning::Inert => false,
+            PanelMeaning::Logical(command) => {
+                screen_action(self.screen(), command) != ScreenAction::Nothing
+            }
+            PanelMeaning::Routine(_)
+            | PanelMeaning::ToggleBrew
+            | PanelMeaning::ToggleWater
+            | PanelMeaning::TogglePower => true,
+        }
+    }
+
+    /// Whether function slot `slot` holds a routine that can run now. An empty slot cannot.
+    #[cfg(feature = "eyespi-hmi")]
+    fn function_available(&self, slot: usize) -> bool {
+        self.function_prerequisites[slot].as_ref().is_some_and(|prerequisites| {
+            menu::prerequisites_runnable(prerequisites, self.machine_definition, &self.peripheral_status)
+        })
+    }
+
+    /// The hold to show on the lights: one that just fired, or one under way that will do
+    /// something when it does.
+    ///
+    /// Gated like [`Self::check_long_hold`] gates the firing, so a hold that would be refused
+    /// does not fade up to nothing. Button 3's in-menu hold is not shown; only the menu and the
+    /// dose have an effect on the lights.
+    #[cfg(feature = "eyespi-hmi")]
+    fn hold_light(&self, now: Instant) -> Option<Hold> {
+        let ramp = |hold_ms: u64| HoldPhase::Rising { ramp_ms: (hold_ms - HOLD_EVENT_OFFSET_MS) as u16 };
+        if let Some((button, until)) = self.hold_confirmed
+            && now < until
+        {
+            return Some(Hold { button, phase: HoldPhase::Confirmed });
+        }
+        if self.button_5_hold_start.is_some() && !self.menu.is_open() && !self.machine_is_busy() {
+            return Some(Hold { button: BREWING_BUTTON, phase: ramp(MENU_HOLD_MS) });
+        }
+        // Armed on the idle screen only, and dropped by `check_long_hold` when it stops being.
+        if self.button_6_hold_start.is_some() {
+            return Some(Hold { button: WATER_TAP_BUTTON, phase: ramp(DOSE_TAG_HOLD_MS) });
+        }
+        None
     }
 
     /// What the open menu is missing, or `None` if it has everything it needs.
@@ -821,8 +1013,15 @@ impl ButtonEventHandler {
 
         // Cloned rather than projected, because a prerequisite names a capability and only
         // the whole map can answer which peripheral has it. Read when a routine list is
-        // rebuilt, not per frame.
+        // rebuilt, and with `eyespi-hmi` for the function buttons' lights -- not per frame.
         self.peripheral_status = status.peripheral_status.clone();
+
+        // Heating or ready, for the button lights. The display's own function, so a READY
+        // screen cannot sit over a yellow button.
+        #[cfg(feature = "eyespi-hmi")]
+        {
+            self.readiness = crate::display_state::readiness(status);
+        }
 
         // The live weight, for the dose-capture gate. `None` covers both "no scale paired"
         // and "paired and not answering", which want the same message: there is nothing to
@@ -937,6 +1136,7 @@ impl ButtonEventHandler {
 
     fn clear_hold_deadlines(&mut self) {
         self.button_3_hold_start = None;
+        self.button_4_hold_start = None;
         self.button_5_hold_start = None;
         self.button_6_hold_start = None;
     }
@@ -964,7 +1164,17 @@ impl ButtonEventHandler {
             wifi_pending: self.wifi_request.is_some(),
             notice: self.notice,
             service_action: self.service_action,
+            buttons: if self.menu.top() == Some(MenuId::ButtonTest) {
+                self.raw_buttons
+            } else {
+                ButtonSet::EMPTY
+            },
         }
+    }
+
+    /// Record the latest raw sample, for the button test.
+    pub fn set_raw_buttons(&mut self, buttons: ButtonSet) {
+        self.raw_buttons = buttons;
     }
 
     /// Open the menu, if the machine is in a state to have one opened.
@@ -1048,36 +1258,24 @@ impl ButtonEventHandler {
             return self.handle_menu_command(command);
         }
 
-        match (self.screen(), command) {
-            // Refused when the machine is busy, which covers the two screens below -- so a
-            // dial cannot reach a menu the panel would not have opened.
-            (_, InputCommand::Menu) => {
+        match screen_action(self.screen(), command) {
+            ScreenAction::OpenMenu => {
                 self.open_menu();
                 vec![]
             }
-            // The brewing screen drives the pump by hand: `-` and `+` dial the current mode's
-            // target, Select advances the mode. The panel's chip and `COMMAND` figure are
-            // already fed from `brew_control_target`, so these need no display work -- the
-            // readout follows the command round through the controller.
-            (DisplayMode::Brewing, InputCommand::Decrement(_)) => self.adjust_free_brew(false),
-            (DisplayMode::Brewing, InputCommand::Increment(_)) => self.adjust_free_brew(true),
-            (DisplayMode::Brewing, InputCommand::Activate) => self.advance_free_brew_mode(),
-            // The brewing screen's reading of Return. Button 5 says the same thing in
-            // hardware; see `resolve`.
-            (DisplayMode::Brewing, InputCommand::Return) => {
+            ScreenAction::AdjustFreeBrew { increment } => self.adjust_free_brew(increment),
+            ScreenAction::AdvanceFreeBrewMode => self.advance_free_brew_mode(),
+            ScreenAction::StopBrew => {
                 defmt::info!("Return on the brewing screen - stopping the brew");
                 vec![MachineCommand::StopBrewing(
                     SingleGroupControllerGroups::SingleGroup.as_index(),
                 )]
             }
-            // The routine screen's reading of it. This is now the *only* way to cancel from
-            // the panel: buttons 1-4 used to send `CancelRoutine` whenever one was running,
-            // and they no longer reach this screen at all. See `routine_command`.
-            (DisplayMode::RoutineExecution, InputCommand::Return) => {
+            ScreenAction::CancelRoutine => {
                 defmt::info!("Return on the routine screen - cancelling the routine");
                 vec![MachineCommand::CancelRoutine]
             }
-            _ => vec![],
+            ScreenAction::Nothing => vec![],
         }
     }
 
@@ -1171,6 +1369,8 @@ impl ButtonEventHandler {
         if self.menu.is_open() {
             if buttons == SET_ROUTINE_2 {
                 self.button_3_hold_start = Some(now);
+            } else if buttons == SET_ROUTINE_3 && self.menu.top() == Some(MenuId::ButtonTest) {
+                self.button_4_hold_start = Some(now);
             }
             return;
         }
@@ -1390,8 +1590,10 @@ impl ButtonEventHandler {
     /// button must not queue behind one.
     ///
     /// Closing it properly means caching the four routines' prerequisites on this handler,
-    /// refreshed off `ROUTINES_CHANGED` at the existing lock point rather than per press.
-    /// Until then the refusal is real but invisible here.
+    /// refreshed at the existing lock point rather than per press. **With `eyespi-hmi` that
+    /// cache exists** -- `function_prerequisites`, refreshed off `ROUTINES_GENERATION` -- and
+    /// a slot that cannot run is lit solid red before anyone presses it. The press itself still
+    /// sends unconditionally, and on the carrier's panel the refusal is still invisible here.
     ///
     /// **These buttons no longer cancel.** They used to send `CancelRoutine` whenever a
     /// routine was running, but they are only reachable from the idle screen now, and the
@@ -1442,10 +1644,6 @@ impl ButtonEventHandler {
     /// dose silently replaces one that may have been set from the app and is not correctable
     /// from the panel.
     pub fn check_long_hold(&mut self, now: Instant) -> Option<MachineCommand> {
-        const MENU_HOLD_MS: u64 = 1500;
-        const DOSE_TAG_HOLD_MS: u64 = 3000;
-        const HOLD_EVENT_OFFSET_MS: u64 = SETTLING_DELAY_MS + PRESS_AND_HOLD_THRESHOLD_MS;
-
         /// How long button 3 must be held on a routine row to start it without the parameter
         /// screen.
         ///
@@ -1479,6 +1677,21 @@ impl ButtonEventHandler {
             self.button_6_hold_start = None;
         }
 
+        // Button 4's hold leaves the button test and means nothing anywhere else.
+        if self.menu.top() != Some(MenuId::ButtonTest) {
+            self.button_4_hold_start = None;
+        }
+
+        if let Some(started) = self.button_4_hold_start {
+            // The same 1.5 s as the panel's other deliberate holds.
+            let held = now.saturating_duration_since(started).as_millis();
+            if held >= MENU_HOLD_MS - HOLD_EVENT_OFFSET_MS {
+                self.button_4_hold_start = None;
+                defmt::info!("Menu: held to leave the button test");
+                return self.drive_menu(MenuIntent::BackHold).into_iter().next();
+            }
+        }
+
         if let Some(started) = self.button_3_hold_start {
             let held = now.saturating_duration_since(started).as_millis();
             if held >= RUN_ROUTINE_HOLD_MS - HOLD_EVENT_OFFSET_MS {
@@ -1497,6 +1710,11 @@ impl ButtonEventHandler {
                 // Checked here rather than when the deadline was armed: 1.5 s is long enough for
                 // a schedule to have started a routine in the meantime.
                 self.open_menu();
+                // Flashed only if it worked: a refused open leaves the menu closed.
+                #[cfg(feature = "eyespi-hmi")]
+                if self.menu.is_open() {
+                    self.hold_confirmed = Some((BREWING_BUTTON, now + embassy_time::Duration::from_millis(HOLD_CONFIRM_MS)));
+                }
                 return None;
             }
         }
@@ -1524,6 +1742,11 @@ impl ButtonEventHandler {
                 }
 
                 defmt::info!("Button 6 held - tagging the dose from the group scale");
+                // Flashed here and not on refusal above, which the screen's notice covers.
+                #[cfg(feature = "eyespi-hmi")]
+                {
+                    self.hold_confirmed = Some((WATER_TAP_BUTTON, now + embassy_time::Duration::from_millis(HOLD_CONFIRM_MS)));
+                }
                 return Some(MachineCommand::TagDoseFromScale(ScaleSelector::GroupScale(
                     SingleGroupControllerGroups::SingleGroup.as_index(),
                 )));
@@ -1537,7 +1760,7 @@ impl ButtonEventHandler {
 /// Embassy task for running the button controller
 #[embassy_executor::task]
 pub async fn button_controller_task(
-    mut mcp23017: Mcp23017<I2cDevice<'static, NoopRawMutex, I2c<'static, embassy_rp::peripherals::I2C1, Async>>, embassy_time::Delay>,
+    mut expander: ButtonExpander,
     mut button_interrupt: embassy_rp::gpio::Input<'static>,
     command_sender: Sender<'static, AtomicRawMutex, MachineCommand, 10>,
     mut status_receiver: StatusSubscriber,
@@ -1563,6 +1786,10 @@ pub async fn button_controller_task(
     let mut service_action_receiver = crate::SERVICE_ACTION_WATCH
         .receiver()
         .expect("the service action watch has a receiver slot for the button task");
+    #[cfg(feature = "eyespi-hmi")]
+    let lights_sender = crate::hmi_leds::BUTTON_LIGHTS.sender();
+    #[cfg(feature = "eyespi-hmi")]
+    let mut lights_published: Option<[ButtonLight; BUTTONS]> = None;
 
     defmt::info!("Button controller task started");
 
@@ -1605,22 +1832,26 @@ pub async fn button_controller_task(
         Some(snapshot)
     };
 
-    mcp23017.set_pin_pullup(ROUTINE_BUTTON_0 as u8, true).await.unwrap();
-    mcp23017.set_pin_pullup(ROUTINE_BUTTON_1 as u8, true).await.unwrap();
-    mcp23017.set_pin_pullup(ROUTINE_BUTTON_2 as u8, true).await.unwrap();
-    mcp23017.set_pin_pullup(ROUTINE_BUTTON_3 as u8, true).await.unwrap();
-    mcp23017.set_pin_pullup(BREWING_BUTTON as u8, true).await.unwrap();
-    mcp23017.set_pin_pullup(WATER_TAP_BUTTON as u8, true).await.unwrap();
-    mcp23017.set_pin_pullup(MP_PADDLE_SWITCH_BUTTON as u8, true).await.unwrap();
-    mcp23017.set_pin_pullup(ON_BOARD_BUTTON as u8, true).await.unwrap();
+    expander.set_pin_pullup(ROUTINE_BUTTON_0 as u8, true).await.unwrap();
+    expander.set_pin_pullup(ROUTINE_BUTTON_1 as u8, true).await.unwrap();
+    expander.set_pin_pullup(ROUTINE_BUTTON_2 as u8, true).await.unwrap();
+    expander.set_pin_pullup(ROUTINE_BUTTON_3 as u8, true).await.unwrap();
+    expander.set_pin_pullup(BREWING_BUTTON as u8, true).await.unwrap();
+    expander.set_pin_pullup(WATER_TAP_BUTTON as u8, true).await.unwrap();
+    expander.set_pin_pullup(MP_PADDLE_SWITCH_BUTTON as u8, true).await.unwrap();
+    expander.set_pin_pullup(ON_BOARD_BUTTON as u8, true).await.unwrap();
 
 
     // Configure all button pins (0-5 on Port A) for interrupt-on-change
-    if let Err(e) = mcp23017.set_port_interrupt(Port::A, InterruptMode::OnChange).await {
+    if let Err(e) = expander.set_port_interrupt(Port::A, InterruptMode::OnChange).await {
         defmt::error!("Failed to configure button interrupts: {:?}", e);
     } else {
         defmt::info!("Button interrupts configured successfully");
     }
+
+    // DIAGNOSTIC: the last port A value logged. See the loop.
+    #[cfg(feature = "eyespi-hmi")]
+    let mut last_raw_state: Option<u8> = None;
 
     // Main button event-driven loop
     loop {
@@ -1677,8 +1908,37 @@ pub async fn button_controller_task(
         // `scale_calibration` reads that as "this machine cannot calibrate" and offers no
         // rows. The calibration rows would then appear only after an unrelated visit to the
         // routines list.
-        if handler.menu.is_open() && handler.machine_definition.is_none() {
+        //
+        // With `eyespi-hmi` it is latched whether or not a menu is open: the function buttons'
+        // lights ask whether each slot can run from the idle screen, where no menu ever is.
+        #[cfg(not(feature = "eyespi-hmi"))]
+        let wants_definition = handler.menu.is_open();
+        #[cfg(feature = "eyespi-hmi")]
+        let wants_definition = true;
+        if wants_definition && handler.machine_definition.is_none() {
             handler.machine_definition = *crate::MACHINE_DEFINITION_REF.lock().await;
+        }
+
+        // The four function slots' prerequisites, for their buttons' lights, re-read whenever
+        // the routine list has changed since they last were. At the same point as the fetch
+        // below and for its reason: the repository lock must not be taken in the event path.
+        //
+        // The generation is read before the slots, so a change landing mid-read leaves this
+        // one behind and is picked up on the next iteration.
+        #[cfg(feature = "eyespi-hmi")]
+        {
+            let generation = variegated_controller_lib::routine::ROUTINES_GENERATION
+                .load(core::sync::atomic::Ordering::Relaxed);
+            if handler.routines_generation != Some(generation) {
+                let mut repository = routine_repository.lock().await;
+                for (slot, prerequisites) in handler.function_prerequisites.iter_mut().enumerate() {
+                    *prerequisites = repository
+                        .get_routine(RoutineIndex::Function(slot as u32))
+                        .await
+                        .map(|routine| routine.prerequisites.clone());
+                }
+                handler.routines_generation = Some(generation);
+            }
         }
 
         // Fetch what the open menu needs. Answers `None` for a settled menu, so this is a
@@ -1852,7 +2112,7 @@ pub async fn button_controller_task(
             Either::First(_) => {
                 // Interrupt fired - button state changed
                 // Read interrupt capture register (clears interrupt and gives captured GPIO state)
-                match mcp23017.read_interrupt_capture().await {
+                match expander.read_interrupt_capture().await {
                     Ok(captured) => {
                         // Port A is in lower 8 bits (buttons are on pins 0-5 of Port A)
                         let port_a_state = (captured & 0xFF) as u8;
@@ -1867,7 +2127,7 @@ pub async fn button_controller_task(
             }
             Either::Second(_) => {
                 // Timeout - periodic check for state machine updates
-                match mcp23017.read_port_a().await {
+                match expander.read_port_a().await {
                     Ok(state) => Some(state),
                     Err(e) => {
                         defmt::error!("Failed to read button states: {:?}", e);
@@ -1877,10 +2137,21 @@ pub async fn button_controller_task(
             }
         };
 
+        // DIAGNOSTIC, for bringing up the EyeSPI HMI board: every change in what the expander
+        // reports, at info level. Remove once the board is up.
+        #[cfg(feature = "eyespi-hmi")]
+        if let Some(raw_state) = button_state_opt
+            && last_raw_state != Some(raw_state)
+        {
+            defmt::info!("Buttons: port A reads 0x{:02x}", raw_state);
+            last_raw_state = Some(raw_state);
+        }
+
         // Process button state through recognizer and handler
         if let Some(raw_state) = button_state_opt {
             let button_set = button_set_from_port_a(raw_state);
             let now = Instant::now();
+            handler.set_raw_buttons(button_set);
 
             // Update recognizer and check for events
             // Milliseconds, not an `Instant`: the recognizer is host-testable precisely
@@ -1912,6 +2183,18 @@ pub async fn button_controller_task(
         let menu_after = handler.menu_snapshot();
         if menu_after != menu_before {
             menu_sender.send(menu_after);
+        }
+
+        // The button lights, on the same terms: every iteration, sent only on change. They are
+        // a function of state this loop already holds, and of the clock -- a fired hold's
+        // flash lapses on its own -- so recomputing them each 10 ms tick is what notices both.
+        #[cfg(feature = "eyespi-hmi")]
+        {
+            let lights = handler.button_lights(Instant::now());
+            if Some(lights) != lights_published {
+                lights_sender.send(lights);
+                lights_published = Some(lights);
+            }
         }
     }
 }

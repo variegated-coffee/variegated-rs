@@ -28,7 +28,7 @@ use variegated_controller_types::{
 use variegated_gs3_panel::slots::{Annotation, DataPoint, DataPointMask, Offer, Role};
 use variegated_gs3_panel::view::{
     Clock, Command, ExitView, FreeBrewView, HourMinute, IdleView, MarkState, NextEvent, OffView,
-    Outcome, Overlay, PanelView, PostView, Quantity, Readiness, RoutineView, StateView, StepView,
+    Outcome, Overlay, PanelView, PostView, Quantity, RoutineView, StateView, StepView,
 };
 use variegated_machine_menu::{schedule_action_summary, ScheduleActionKind};
 use variegated_timekeeping::DateTimeInZone;
@@ -546,7 +546,7 @@ pub fn panel_view<'a>(
             steam_temperature: steam.and_then(|boiler| boiler.temperature),
             steam_pressure: steam.and_then(|boiler| boiler.pressure),
             steam_target_bar: steam.map(|boiler| boiler.control_state.values.target_pressure),
-            readiness: readiness(brew, steam),
+            readiness: crate::display_state::readiness(status),
         }),
 
         DisplayMode::Brewing => StateView::FreeBrew(FreeBrewView {
@@ -620,44 +620,6 @@ pub fn panel_view<'a>(
         marks: marks(state),
         state: state_view,
         overlay: overlay(state, mode),
-    }
-}
-
-/// Whether the machine can be pulled on.
-///
-/// Both boilers, not just the brew one: a steam boiler still climbing means no steam, and a
-/// panel that said READY would be answering a narrower question than the word does.
-fn readiness(
-    brew: Option<&variegated_controller_types::BoilerStatus>,
-    steam: Option<&variegated_controller_types::BoilerStatus>,
-) -> Readiness {
-    use variegated_controller_types::BoilerControlMode;
-
-    /// How far below its setpoint a boiler is still heating rather than ready.
-    ///
-    /// Two degrees, and asymmetric: a boiler above its setpoint is overshooting, which is
-    /// what a PID does on the way to settling, and is not a reason to withhold the word.
-    const HEATING_BAND_C: f32 = 2.0;
-
-    let mut heating = false;
-    for boiler in [brew, steam].into_iter().flatten() {
-        if !matches!(boiler.control_state.mode, BoilerControlMode::Temperature) {
-            continue;
-        }
-        let Some(temperature) = boiler.temperature else {
-            continue;
-        };
-        if temperature < boiler.control_state.values.target_temperature - HEATING_BAND_C {
-            heating = true;
-        }
-    }
-
-    if heating {
-        // No estimate: nothing in the firmware models a boiler's approach, and a number
-        // invented here would be read as one that had been measured.
-        Readiness::Heating { eta_seconds: None }
-    } else {
-        Readiness::Ready
     }
 }
 

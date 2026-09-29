@@ -158,7 +158,7 @@ impl MenuMachine {
                 EditorView::Number { value: editor.value(), unit: editor_unit(id, data) }
             }),
             MenuKind::TimeEditor => self.editor().and_then(EditorState::time).map(EditorView::Time),
-            MenuKind::List => None,
+            MenuKind::List | MenuKind::ButtonTest => None,
         };
 
         let mut drawn: heapless::Vec<MenuRowView<'a>, MAX_VISIBLE_ROWS> = heapless::Vec::new();

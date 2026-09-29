@@ -55,22 +55,25 @@ run() {
 }
 
 # Each firmware crate's `default` feature set *is* its machine's configuration, so the
-# plain builds need no `--features` at all.
+# plain builds need no `--features` at all. The GS3's includes `eyespi-hmi`, so this is the
+# build that compiles `hmi_leds.rs` and every `eyespi-hmi` arm in `buttons.rs` and `main.rs`.
 run gs3 -p variegated-gs3-firmware
-run gs3_pwm_steam_valve -p variegated-gs3-firmware --features=pwm-steam-valve
+# The GS3's default set minus `eyespi-hmi`: the carrier's own panel, which every GS3 line
+# below that drives a part of it starts from. `eyespi-hmi` refuses `pwm-leds`,
+# `character-display` and `pwm-steam-valve`, so those builds need `--no-default-features`.
+GS3_CARRIER=rp235xb,tft-display,gear-pump,belka,bluetooth-group-1-scale,sd-card-storage
+run gs3_pwm_steam_valve -p variegated-gs3-firmware --no-default-features \
+    --features=$GS3_CARRIER,pwm-leds,pwm-steam-valve
 run silvia -p variegated-silvia-firmware
-# `character-display` is not part of the GS3's default set, so without this line the
-# HD44780 driver and its renderer would not be compiled by any gate build -- and an
-# optional feature nothing builds is one that rots. `pwm-leds` is named too even though it
-# is now a default, so that this line keeps saying which optional peripherals it exists to
-# cover rather than quietly depending on the default set to carry one of them.
-run gs3_optional_peripherals -p variegated-gs3-firmware --features=character-display,pwm-leds
-# Also not covered, and newly so: the `not(pwm-leds)` arm in `main.rs` that parks the
-# TLC59108's eight channels off. Since `pwm-leds` joined the default set every gate build
-# compiles the animation instead, and reaching the parking arm needs
-# `--no-default-features` plus the whole set spelled out by hand -- the same shape of hole
-# as `gravity` below. Three lines, but they are the ones that run on a machine built
-# without the LEDs.
+# `character-display` and `pwm-leds` are not part of the GS3's default set, so without this
+# line the HD44780 driver, its renderer and the TLC59108 animation would not be compiled by
+# any gate build -- and an optional feature nothing builds is one that rots.
+run gs3_optional_peripherals -p variegated-gs3-firmware --no-default-features \
+    --features=$GS3_CARRIER,character-display,pwm-leds
+# Still not covered: the `not(any(pwm-leds, eyespi-hmi))` arm in `main.rs` that parks the
+# TLC59108's eight channels off. Every gate build compiles either the animation or the HMI
+# board instead. Three lines, but they are the ones that run on a carrier built without the
+# LEDs.
 # The Silvia without its card, which `sd-card-pio-spi` joining the default set would
 # otherwise leave uncovered -- exactly the shape of hole as `pwm-leds` above. It is the build
 # that reaches every `#[cfg(not(feature = "sd-card-pio-spi"))]` twin: the three `None`s the

@@ -81,9 +81,22 @@ pub fn routine_runnable(
     definition: Option<&variegated_controller_types::MachineDefinition>,
     peripherals: &variegated_controller_types::PeripheralStatus,
 ) -> bool {
+    prerequisites_runnable(&routine.prerequisites, definition, peripherals)
+}
+
+/// [`routine_runnable`] for a routine of which only the prerequisites are kept.
+///
+/// The EyeSPI HMI board's function-button lights ask this of the four function slots on every
+/// status update, and holding four whole routines on the button task to ask it would cost
+/// their steps and parameters for the sake of a short list.
+pub fn prerequisites_runnable(
+    prerequisites: &[variegated_controller_lib::routine::RoutinePrerequisite],
+    definition: Option<&variegated_controller_types::MachineDefinition>,
+    peripherals: &variegated_controller_types::PeripheralStatus,
+) -> bool {
     let Some(definition) = definition else { return true };
     variegated_controller_lib::routine_prerequisites::prerequisites_satisfied(
-        &routine.prerequisites,
+        prerequisites,
         definition,
         peripherals,
     )
@@ -223,6 +236,12 @@ pub struct MenuSnapshot {
     /// both displays, and the service screen's toggle has to read the same answer on all three
     /// sides. The button task holds the controller's watch receiver; the displays do not.
     pub service_action: Option<variegated_controller_types::ServiceAction>,
+    /// Which panel buttons are down, read raw -- before the recognizer's debounce -- while the
+    /// button test is showing, and empty otherwise.
+    ///
+    /// Here for [`Self::notice`]'s reason too. Empty outside the test so that ordinary button
+    /// use does not republish the menu to both displays on every edge.
+    pub buttons: variegated_buttons::ButtonSet,
 }
 
 /// Something the machine refused to do, for the panel to say so.
@@ -284,6 +303,7 @@ impl MenuSnapshot {
             wifi_pending: false,
             notice: None,
             service_action: None,
+            buttons: variegated_buttons::ButtonSet::EMPTY,
         }
     }
 }
