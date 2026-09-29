@@ -492,10 +492,17 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
     async fn request_configuration(&mut self);
 
     /// `TagDoseFromScale` -- read the scale now and record it as the next shot's dose.
+    ///
+    /// A refusal is announced, not only logged: the panel that sent this no longer checks the
+    /// rule itself, and a refused dose changes nothing it could otherwise notice.
     fn tag_dose_from_scale(&mut self, scale: ScaleSelector) {
         let group_index = Self::GROUP_INDEX;
         let weight = self.group().output_weight();
-        shot::tag_dose_from_scale(self.pending_annotations_mut(), scale, group_index, weight);
+        if let Some(refusal) =
+            shot::tag_dose_from_scale(self.pending_annotations_mut(), scale, group_index, weight)
+        {
+            self.announce_refusal(refusal);
+        }
     }
 
     /// Where an Identify request goes, on a machine with something to flash.
@@ -547,6 +554,15 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
                 interlock: variegated_controller_types::debug::name(interlock),
             },
         );
+        self.announce_refusal(reason);
+    }
+
+    /// Tell the panel, where there is one, that something was refused.
+    ///
+    /// The half of [`Self::note_refusal`] that is not about an interlock: a dose refused for
+    /// want of a reading is a refusal worth showing, but it trips no interlock and must not be
+    /// logged as one.
+    fn announce_refusal(&mut self, reason: crate::command::shot::RefusalReason) {
         if let Some(sender) = self.refusal_sender() {
             // `try_send` rather than an awaited send: this runs on the control loop, which must
             // not block on a display. A full queue means refusals are already waiting to be

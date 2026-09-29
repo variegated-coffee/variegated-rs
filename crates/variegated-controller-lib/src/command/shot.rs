@@ -77,10 +77,10 @@ pub use variegated_controller_types::RefusalReason;
 
 /// Whether a scale reading can be recorded as a dose, and why not.
 ///
-/// **One rule, called from two sides.** The controller applies it so that no client can store
-/// a dose of zero, and the GS3's button task applies it *before* sending the command so that a
-/// refused gesture can say something -- a capture that is refused produces no state change, so
-/// there is nothing for a display to notice afterwards.
+/// **Applied in one place: the controller**, so that no client can store a dose of zero. The
+/// GS3's panel used to apply it too, before sending, because a refused capture changes no state
+/// for a display to notice. It no longer has to: the controller announces the refusal on its
+/// refusal channel, as it does an empty tank, and the panel shows that.
 ///
 /// `<= 0.0`, not `== 0.0`. A scale reads slightly negative after something is lifted off it,
 /// and drifts a little either side of zero when empty; all of that is the same "there is
@@ -106,13 +106,14 @@ pub fn dose_refusal(weight: Option<variegated_controller_types::WeightType>) -> 
 ///
 /// **Refused rather than guessed when there is nothing to weigh** -- see [`dose_refusal`]. A
 /// dose silently recorded from the wrong place is worse than no dose at all, because nothing
-/// downstream can tell it was wrong.
+/// downstream can tell it was wrong. The refusal is returned so the caller can announce it: a
+/// refused dose stores nothing, so no `Status` changes for a panel to notice.
 pub fn tag_dose_from_scale(
     pending: &mut ShotAnnotations,
     scale: variegated_controller_types::ScaleSelector,
     group_index: variegated_controller_types::GroupIndex,
     weight: Option<variegated_controller_types::WeightType>,
-) {
+) -> Option<RefusalReason> {
     use variegated_controller_types::{ScaleSelector, ShotAnnotationKey, ShotAnnotationValue};
 
     match scale {
@@ -122,13 +123,13 @@ pub fn tag_dose_from_scale(
         // into "the scale is not reporting".
         ScaleSelector::GroupScale(index) => {
             log_warn!("TagDoseFromScale: no group {} on this machine", index);
-            return;
+            return None;
         }
     }
 
     if let Some(refusal) = dose_refusal(weight) {
         log_warn!("TagDoseFromScale: {:?} -- {}", scale, refusal.reason());
-        return;
+        return Some(refusal);
     }
     // `dose_refusal` has already rejected `None`.
     let grams = weight.unwrap_or_default();
@@ -142,6 +143,7 @@ pub fn tag_dose_from_scale(
             pending.len()
         ),
     }
+    None
 }
 
 /// Open a shot log for a shot the user started by hand.
@@ -475,5 +477,24 @@ mod tests {
 
         tag_dose_from_scale(&mut pending, ScaleSelector::GroupScale(0), 0, Some(18.5));
         assert!(pending.get(&ShotAnnotationKey::DoseWeight).is_some());
+    }
+
+    /// A refused dose says why, so the controller can announce it: the panel no longer checks
+    /// the rule itself before sending, and a refusal that stored nothing changes no `Status`
+    /// for it to notice.
+    #[test]
+    fn a_refused_dose_reports_why() {
+        use variegated_controller_types::ScaleSelector;
+
+        let mut pending = ShotAnnotations::new();
+        let group = ScaleSelector::GroupScale(0);
+        assert_eq!(tag_dose_from_scale(&mut pending, group, 0, None), Some(RefusalReason::NoReading));
+        assert_eq!(
+            tag_dose_from_scale(&mut pending, group, 0, Some(0.0)),
+            Some(RefusalReason::NothingOnScale)
+        );
+        assert_eq!(tag_dose_from_scale(&mut pending, group, 0, Some(18.5)), None);
+        // Another group's scale is a client bug, logged; not something to tell the operator.
+        assert_eq!(tag_dose_from_scale(&mut pending, ScaleSelector::GroupScale(1), 0, None), None);
     }
 }

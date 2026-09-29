@@ -1724,25 +1724,11 @@ impl ButtonEventHandler {
             if held >= DOSE_TAG_HOLD_MS - HOLD_EVENT_OFFSET_MS {
                 self.button_6_hold_start = None;
 
-                // Refused here rather than at the controller, which is the only place it can
-                // be *said*. The controller applies the same rule -- see
-                // `command::shot::dose_refusal` -- but a refusal there stores nothing, and
-                // storing nothing produces no `Status` change for a display to notice. A
-                // three-second hold that leaves the panel exactly as it was is
-                // indistinguishable from a broken button.
-                if let Some(refusal) =
-                    variegated_controller_lib::command::shot::dose_refusal(self.group_weight)
-                {
-                    defmt::info!("Button 6 held - dose refused: {}", refusal.reason());
-                    self.notice = Some(crate::menu::Notice {
-                        refusal,
-                        until: now + NOTICE_DURATION,
-                    });
-                    return None;
-                }
-
+                // Sent whatever the scale reads: the controller applies the dose rule and
+                // announces a refusal on its refusal channel, which this task drains into a
+                // notice. The confirm flash therefore cannot wait for the verdict, so a refused
+                // hold flashes and then shows the notice.
                 defmt::info!("Button 6 held - tagging the dose from the group scale");
-                // Flashed here and not on refusal above, which the screen's notice covers.
                 #[cfg(feature = "eyespi-hmi")]
                 {
                     self.hold_confirmed = Some((WATER_TAP_BUTTON, now + embassy_time::Duration::from_millis(HOLD_CONFIRM_MS)));
