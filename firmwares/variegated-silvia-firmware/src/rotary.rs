@@ -6,26 +6,21 @@ use embassy_sync::blocking_mutex::raw::NoopRawMutex;
 // The controller's channel family; see the note on `COMMAND_CHANNEL` in `main.rs`.
 use variegated_hal::SyncSendRawMutex;
 use embassy_sync::channel::Sender;
-use embassy_time::Timer;
+use embassy_time::{Instant, Timer};
 use embedded_hal::digital::InputPin;
 use embedded_hal_async::digital::Wait;
+use variegated_controller_types::panel::PanelOrigin;
 use variegated_controller_types::{
-    Configuration, InputCommand, MachineCommand, MachineDefinition, MachineMode, RoutineIndex,
-    ServiceAction, Status,
+    Configuration, InputCommand, MachineCommand, MachineMode, ServiceAction, Status,
 };
 use crate::{RoutineRepository, StatusSubscriber, ConfigurationSubscriber};
-use variegated_machine_menu::{
-    apply_schedule_change, routine_rows, schedule_rows, FreeBrewMeasurements, FreeBrewState,
-    ParameterValues, RoutineRows, ScheduleChange, ScheduleRows,
-};
-use variegated_menu_content::capabilities::{MachineCapabilities, MenuLists};
-use variegated_menu_content::machine::{MenuEffect, MenuIntent, MenuMachine};
-use variegated_menu_content::tree::{
-    ExternalScreen, MenuConfig, MenuContext, MenuData, MenuFetch, MenuId,
-};
+use variegated_machine_menu::{apply_schedule_change, routine_rows, schedule_rows, FreeBrewState};
+use variegated_menu_content::machine::MenuIntent;
+use variegated_menu_content::panel::PanelHost;
+use variegated_menu_content::tree::{ExternalScreen, MenuContext, MenuFetch, MenuId};
 use variegated_menu_content::{MenuProfile, OwnedMenuScreen};
 use variegated_controller_types::SingleGroupControllerGroups::SingleGroup;
-use variegated_controller_lib::routine::{Routine, RoutineRepository as RoutineRepositoryTrait};
+use variegated_controller_lib::routine::RoutineRepository as RoutineRepositoryTrait;
 use variegated_controller_lib::schedule::{schedule_at, ScheduleStore as ScheduleStoreTrait};
 
 // `ConfigEditType` was here: a second enumeration of the two editable temperatures, beside the
@@ -78,7 +73,7 @@ impl IdleSubState {
 /// **Six of these used to be menus.** `ListMenu`, `RoutineParameters`,
 /// `ParameterManipulation`, `ConfigValueEdit`, `ScaleSettings` and the two settings readouts
 /// were each their own state, with their own navigation, their own idea of what "back" meant
-/// and their own renderer. They are now one [`MenuMachine`], which is the same one the GS3
+/// and their own renderer. They are now one [`PanelHost`], which is the same one the GS3
 /// drives and is host-tested in `variegated-menu-content`.
 ///
 /// What is left here is what genuinely is not a menu: the idle screen, the pump under the
@@ -101,7 +96,7 @@ pub(crate) enum UIState {
     RoutineExecution,
     /// The menu, **already resolved for drawing**.
     ///
-    /// Not the [`MenuMachine`]: that stays on the input task, which is the only thing that
+    /// Not the [`PanelHost`]: that stays on the input task, which is the only thing that
     /// may decide what a row index means. The renderer runs in a different task and would
     /// otherwise need the fetched lists to resolve its own screen -- two builders for one
     /// list, and two chances to disagree about its length. Handing over the finished window
@@ -131,8 +126,8 @@ impl Default for UIState {
 #[derive(Debug, Default, Clone)]
 pub(crate) struct UIStatus {
     pub(crate) state: UIState,
-    /// The free brew's control mode and its targets. Shared with the GS3's panel and
-    /// host-tested there -- see [`variegated_machine_menu::FreeBrewState`].
+    /// The free brew's control mode and its targets, for drawing: a copy of the
+    /// [`PanelHost`]'s, which owns them and seeds them from the controller when a brew starts.
     pub(crate) free_brew: FreeBrewState,
 }
 
@@ -186,46 +181,20 @@ pub(crate) struct RotaryController<'a, C, const N: usize> where
     status_receiver: StatusSubscriber,
     configuration_receiver: ConfigurationSubscriber,
     previous_brewing_state: bool,
+    /// The latest `Status`, for what the idle screen's press and the menu's Wi-Fi row read.
     current_status: Status,
-    current_configuration: Option<Configuration>,
-    /// Where the user is in the menu.
+    /// The menu, its fetched lists, the free brew and the busy guard: the same host the GS3
+    /// drives, host-tested in `variegated-menu-content`.
     ///
-    /// **The only copy**, and it never leaves this task. What the renderer gets is the
-    /// resolved screen on [`UIState::Menu`]; see the note there.
-    menu: MenuMachine,
+    /// **The only copy of where the user is**, and it never leaves this task. What the
+    /// renderer gets is the resolved screen on [`UIState::Menu`]; see the note there. This
+    /// task's part is the async half the host cannot do: the store and repository locks.
+    host: PanelHost,
     /// Where the schedule rows come from, and where a time or an enable goes back to.
     ///
     /// `UpdateScheduleItem` replaces the stored item wholesale, so committing an edit needs
     /// the schedule's day set, date, `once` flag and actions -- which only the store has.
     schedule_store: &'static crate::ScheduleStoreMutex,
-    /// This machine's shape, for the capability answers the menu cannot work out itself.
-    ///
-    /// Latched from the same static the display task reads, and only while a menu is open:
-    /// taking that lock on every loop iteration would put it in the input path for nothing.
-    machine_definition: Option<&'static MachineDefinition>,
-    /// The routine list backing `MenuId::Routines`, once fetched.
-    ///
-    /// Fetched when that menu opens and dropped when it closes, rather than rebuilt per
-    /// iteration: the repository is RAM-cached after its first load, but the ESP transceiver
-    /// holds its lock for the length of a chunked routine read, and stalling the input loop
-    /// behind that would make the knob unresponsive.
-    menu_routines: Option<RoutineRows>,
-    /// The routine a parameter screen is open on, and which one it is.
-    ///
-    /// Doubly optional for the GS3's reason: the outer says whether the fetch happened, the
-    /// inner is its result. A routine deleted over HTTP while its screen was open must still
-    /// count as fetched, or the fetch is asked for again on every iteration forever.
-    menu_routine: Option<(RoutineIndex, Option<Routine>)>,
-    /// Every stored schedule, for `MenuId::Schedules` and the menus below it.
-    ///
-    /// `None` before the first fetch; an *empty* list is a different and legitimate answer.
-    menu_schedules: Option<ScheduleRows>,
-    /// A schedule rewrite asked for and not yet resolved.
-    ///
-    /// Deferred rather than sent on the spot, because building the command needs the stored
-    /// item and the press path is synchronous -- the store's lock must not be taken in the
-    /// event handler, for the reason the routine repository's is not.
-    pending_schedule_change: Option<(u32, ScheduleChange)>,
     /// The service operation the controller publishes as running.
     service_action_receiver: embassy_sync::watch::Receiver<
         'a,
@@ -233,8 +202,6 @@ pub(crate) struct RotaryController<'a, C, const N: usize> where
         Option<ServiceAction>,
         { variegated_controller_lib::command::service::SERVICE_ACTION_WATCH_RECEIVERS },
     >,
-    /// Its last value, for the service screen's toggle.
-    service_action: Option<ServiceAction>,
 }
 
 impl<'a, C, const N: usize> RotaryController<'a, C, N>
@@ -274,16 +241,11 @@ where
             configuration_receiver,
             previous_brewing_state: false,
             current_status: Status::default(),
-            current_configuration: None,
-            menu: MenuMachine::closed(),
+            // No layout: the encoder is not a button panel, and turns and presses are mapped
+            // to intents here. The origin bound is never read -- this profile offers no trim.
+            host: PanelHost::new(Self::PANEL, None, PanelOrigin::default()),
             schedule_store,
-            machine_definition: None,
-            menu_routines: None,
-            menu_routine: None,
-            menu_schedules: None,
-            pending_schedule_change: None,
             service_action_receiver,
-            service_action: None,
         }
     }
 
@@ -296,12 +258,21 @@ where
 
     /// Whether a menu is open.
     fn menu_open(&self) -> bool {
-        self.menu.is_open()
+        self.host.menu().is_open()
     }
 
-    /// Open the menu at `root`, fetch what it needs, and show it.
+    /// The time the host is clocked in.
+    fn now_ms() -> u64 {
+        Instant::now().as_millis()
+    }
+
+    /// Open the menu at `root`, fetch what it needs, and show it. Refused while the machine
+    /// is brewing, dispensing or running a routine -- see [`PanelHost::open_menu`].
     async fn open_menu(&mut self, root: MenuId) {
-        self.menu.handle_open(root);
+        if !self.host.open_menu(root) {
+            info!("Menu: not opened, the machine is busy");
+            return;
+        }
         self.refresh_menu().await;
     }
 
@@ -321,215 +292,120 @@ where
     /// display task is what makes the single-builder rule structural: that task holds no
     /// fetched list, so it cannot compute a row count at all, let alone a different one.
     fn publish_menu_screen(&mut self) {
-        if !self.menu.is_open() {
-            return;
-        }
-
-        let Self { menu, menu_routines, menu_routine, menu_schedules, .. } = self;
-        let routine_ref = menu_routine.as_ref().and_then(|(_, r)| r.as_ref());
-        let data = Self::menu_data(
-            menu.values(),
-            menu_routines.as_ref(),
-            routine_ref,
-            menu_schedules.as_ref(),
-            self.current_configuration.as_ref(),
-            &self.current_status,
-            self.machine_definition,
-        );
-        let ctx = Self::menu_context(
-            &self.current_status,
-            self.current_configuration.as_ref(),
-            self.service_action,
-        );
         let ssid = MenuContext::wifi_ssid(&self.current_status);
-
-        if let Some(screen) = menu.screen(&data, &Self::PANEL) {
-            self.status.state = UIState::Menu(screen.to_owned(&ctx, ssid));
+        if let Some(screen) = self.host.menu_screen() {
+            self.status.state = UIState::Menu(screen.to_owned(self.host.menu_context(), ssid));
         }
     }
 
-    /// Fetch whatever the open menu is missing.
-    async fn pump_menu_fetches(&mut self) {
-        if !self.menu.is_open() {
-            // Nothing open: drop what was fetched for it. A `Routine` clone is not small, and
-            // the schedule list goes too, so one added from the web while the menu was shut is
-            // picked up on the next entry rather than never.
-            self.menu_routines = None;
-            self.menu_routine = None;
-            self.menu_schedules = None;
+    /// Re-resolve the open menu, and publish it only if it changed.
+    ///
+    /// For what changes a screen without a press -- a fill stopped by the controller, the
+    /// machine switched on, the tank running dry, the Wi-Fi row's "..." settling -- because the
+    /// renderer only sees what is published. Compared so that ten statuses a second do not
+    /// each wake the display.
+    async fn republish_menu_screen(&mut self) {
+        if !self.menu_open() {
             return;
         }
+        let before = match &self.status.state {
+            UIState::Menu(screen) => Some(screen.clone()),
+            _ => None,
+        };
+        self.publish_menu_screen();
+        let changed = matches!(
+            &self.status.state,
+            UIState::Menu(screen) if before.as_ref() != Some(screen)
+        );
+        if changed {
+            self.send_ui_status().await;
+        }
+    }
 
-        if self.machine_definition.is_none() {
-            self.machine_definition = *crate::MACHINE_DEFINITION_REF.lock().await;
+    /// Publish what the renderer draws, with the host's free-brew targets copied in.
+    async fn send_ui_status(&mut self) {
+        self.status.free_brew = *self.host.free_brew();
+        self.ui_status_sender.send(self.status.clone()).await;
+    }
+
+    /// Send what the host asked for, in order.
+    async fn send_all(&mut self, commands: impl IntoIterator<Item = MachineCommand>) {
+        for command in commands {
+            self.command_sender.send(command).await;
+        }
+    }
+
+    /// Fetch whatever the open menu is missing. Nothing is asked for while the menu is shut,
+    /// and the host has dropped what was fetched for it when it closed.
+    async fn pump_menu_fetches(&mut self) {
+        // Latched from the same static the display task reads, and only while a menu is open:
+        // taking that lock on every loop iteration would put it in the input path for nothing.
+        if self.host.wants_definition() {
+            self.host.set_machine_definition(*crate::MACHINE_DEFINITION_REF.lock().await);
         }
 
-        if let Some(fetch) = variegated_menu_content::tree::pending_fetch(
-            self.menu.top(),
-            self.menu_routines.is_some(),
-            self.menu_routine.as_ref().map(|(index, _)| *index),
-        ) {
-            match fetch {
-                MenuFetch::Routines => {
-                    let mut repo = self.routine_repository.lock().await;
-                    let capabilities = MachineCapabilities::new(
-                        self.machine_definition,
-                        &self.current_status.peripheral_status,
-                    );
-                    self.menu_routines = Some(routine_rows(
+        // Fetched when the menu asks and held until it closes, rather than rebuilt per
+        // iteration: the repository is RAM-cached after its first load, but the ESP transceiver
+        // holds its lock for the length of a chunked routine read, and stalling the input loop
+        // behind that would make the knob unresponsive.
+        match self.host.pending_fetch() {
+            Some(MenuFetch::Routines) => {
+                let mut repo = self.routine_repository.lock().await;
+                let rows = {
+                    let capabilities = self.host.capabilities();
+                    routine_rows(
                         repo.iterate_routines_with_indices().await,
                         variegated_menu_content::tree::LIST_FUNCTION_ROUTINES,
                         |routine| capabilities.routine_runnable(routine),
-                    ));
-                }
-                MenuFetch::Routine(index) => {
-                    let mut repo = self.routine_repository.lock().await;
-                    let routine = repo.get_routine(index).await.cloned();
-                    drop(repo);
-                    self.menu.seed_routine(
-                        routine.as_ref(),
-                        self.current_status.pending_shot_annotations.dose_weight(),
-                    );
-                    self.menu_routine = Some((index, routine));
-                }
+                    )
+                };
+                drop(repo);
+                self.host.provide_routines(rows);
             }
+            Some(MenuFetch::Routine(index)) => {
+                let mut repo = self.routine_repository.lock().await;
+                let routine = repo.get_routine(index).await.cloned();
+                drop(repo);
+                self.host.provide_routine(index, routine);
+            }
+            None => {}
         }
 
-        // The schedule list is published rather than fetched per side on the GS3, because two
-        // sides fetching a sparse-indexed list is two chances to disagree about its length.
-        // Here there is only one side, so it is simply fetched -- but for the same reason it
-        // is fetched *once* and held, rather than rebuilt per frame.
-        if variegated_menu_content::tree::needs_schedules(
-            self.menu.top(),
-            self.menu_schedules.is_some(),
-        ) {
+        if self.host.needs_schedules() {
             let mut store = self.schedule_store.lock().await;
             // With indices: the storage index is what `UpdateScheduleItem` names, and it is
             // sparse -- `add_schedule` fills holes left by `remove_schedule` -- so a row's
             // position in the list is not the index it is stored under.
-            self.menu_schedules =
-                Some(schedule_rows(store.iterate_schedules_with_indices().await));
+            let rows = schedule_rows(store.iterate_schedules_with_indices().await);
+            drop(store);
+            self.host.provide_schedules(rows);
         }
-    }
-
-    /// What the menu knows, out of what has been fetched.
-    ///
-    /// An associated function taking its inputs rather than a method, because both callers
-    /// need it while holding `&mut self.menu` -- and splitting the struct's fields by hand at
-    /// each call is also a statement about the seam: everything here is *fetched*, and what
-    /// the machine holds is *where the user is*.
-    #[allow(clippy::too_many_arguments)]
-    fn menu_data<'d>(
-        values: ParameterValues,
-        routines: Option<&'d RoutineRows>,
-        routine: Option<&'d Routine>,
-        schedules: Option<&'d ScheduleRows>,
-        configuration: Option<&'d Configuration>,
-        status: &'d Status,
-        definition: Option<&'static MachineDefinition>,
-    ) -> MenuData<'d> {
-        let capabilities = MachineCapabilities::new(definition, &status.peripheral_status);
-        let lists = MenuLists {
-            routines,
-            routine,
-            schedules,
-            bluetooth: configuration.map(|c| &c.bluetooth_peripherals),
-        };
-        MenuData::assemble(lists, values, &capabilities, &Self::menu_config(configuration))
-    }
-
-    /// What the menu reads out of `Configuration`.
-    fn menu_config(configuration: Option<&Configuration>) -> MenuConfig {
-        configuration.map(MenuConfig::from_configuration).unwrap_or_default()
-    }
-
-    /// The projection of `Status` the menu reads.
-    ///
-    /// The two panel-local settings are `Default`: the trim and the data-point ranking are the
-    /// GS3's TFT, and their rows do nothing on this panel.
-    fn menu_context(
-        status: &Status,
-        configuration: Option<&Configuration>,
-        service_action: Option<ServiceAction>,
-    ) -> MenuContext {
-        MenuContext::from_status(
-            status,
-            false,
-            Self::menu_config(configuration),
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            service_action,
-        )
     }
 
     /// Hand one intent to the menu and carry out what it asks for.
     async fn drive_menu(&mut self, intent: MenuIntent) {
-        let outcome = {
-            let Self { menu, menu_routines, menu_routine, menu_schedules, .. } = self;
-            let routine_ref = menu_routine.as_ref().and_then(|(_, r)| r.as_ref());
-            let data = Self::menu_data(
-                menu.values(),
-                menu_routines.as_ref(),
-                routine_ref,
-                menu_schedules.as_ref(),
-                self.current_configuration.as_ref(),
-                &self.current_status,
-                self.machine_definition,
-            );
-            let ctx = Self::menu_context(
-                &self.current_status,
-                self.current_configuration.as_ref(),
-                self.service_action,
-            );
-            menu.handle(intent, &data, &ctx, &Self::PANEL)
-        };
+        let commands = self.host.drive_menu(intent, Self::now_ms());
 
-        for effect in outcome.effects.iter() {
-            self.apply_menu_effect(*effect).await;
+        if !self.menu_open() {
+            self.status.state = UIState::Idle(IdleSubState::NoMenuItemSelected);
         }
-        if let Some(command) = outcome.command {
-            // A routine started from the menu gets the screen that shows it running, rather
-            // than dropping the user back on idle with a machine that has started pumping.
-            // The effects above have already closed the menu, which is what makes this the
-            // state it lands on.
-            if matches!(command, MachineCommand::RunRoutine(..)) {
-                self.status.state = UIState::RoutineExecution;
-            }
-            self.command_sender.send(command).await;
+        // The pump under the knob. The menu has closed over it, so this is what actually
+        // selects the screen.
+        if let Some(ExternalScreen::FreeBrew) = self.host.take_handover() {
+            self.status.state = UIState::ManualBrew;
         }
+        // A routine started from the menu gets the screen that shows it running, rather than
+        // dropping the user back on idle with a machine that has started pumping.
+        if commands.iter().any(|command| matches!(command, MachineCommand::RunRoutine(..))) {
+            self.status.state = UIState::RoutineExecution;
+        }
+        self.send_all(commands).await;
+        if let Some(refusal) = self.host.take_refusal() {
+            info!("Menu: refused, {:?}", refusal);
+        }
+
         self.resolve_pending_schedule_change().await;
         self.refresh_menu().await;
-    }
-
-    /// Do the thing the menu named but cannot do itself.
-    async fn apply_menu_effect(&mut self, effect: MenuEffect) {
-        match effect {
-            MenuEffect::Closed => {
-                self.status.state = UIState::Idle(IdleSubState::NoMenuItemSelected);
-                self.menu_routines = None;
-                self.menu_routine = None;
-                self.menu_schedules = None;
-            }
-            MenuEffect::DroppedRoutine => self.menu_routine = None,
-            MenuEffect::UpdateSchedule { index, change } => {
-                self.pending_schedule_change = Some((index, change));
-            }
-            // The pump under the knob. `Closed` has already put the state back to idle, so
-            // this is what actually selects the screen.
-            MenuEffect::OpenExternal(ExternalScreen::FreeBrew) => {
-                self.status.state = UIState::ManualBrew;
-            }
-            // This panel has no trim to persist and no data-point ranking to apply -- both are
-            // the GS3's TFT, so those rows have nothing to write here.
-            MenuEffect::Persist(setting) => {
-                warn!("Menu: this panel has no setting to persist ({:?})", setting)
-            }
-            // Nothing to arm: the row's own value column reads the radio, which the comms
-            // processor reports once a second.
-            MenuEffect::WifiWindowRequested => info!("Menu: provisioning window requested"),
-            MenuEffect::Refused(refusal) => info!("Menu: refused, {:?}", refusal),
-        }
     }
 
     /// Turn a deferred schedule edit into the command that rewrites the stored item.
@@ -538,7 +414,7 @@ where
     /// the item wholesale and building it needs the stored one -- behind an async lock the
     /// press path must not take.
     async fn resolve_pending_schedule_change(&mut self) {
-        let Some((index, change)) = self.pending_schedule_change.take() else { return };
+        let Some((index, change)) = self.host.take_pending_schedule_change() else { return };
 
         // Against the store rather than a cached row -- see `schedule_at`.
         let stored = schedule_at(&mut *self.schedule_store.lock().await, index).await;
@@ -550,13 +426,14 @@ where
         self.command_sender
             .send(MachineCommand::UpdateScheduleItem(index, apply_schedule_change(&stored, change)))
             .await;
-        // Re-read on the next entry: the command goes to the controller, which owns the store.
-        self.menu_schedules = None;
+        // The row reads the new value now rather than when the menu is next entered: the
+        // controller owns the store and republishes nothing this panel reads.
+        self.host.apply_schedule_change_locally(index, change);
     }
 
 
     pub async fn task(&mut self) {
-        self.ui_status_sender.send(self.status.clone()).await;
+        self.send_ui_status().await;
 
         loop {
             // An injected event, if one is owed, before waiting for a physical one.
@@ -644,7 +521,7 @@ where
                         Direction::CounterClockwise => MenuIntent::Next,
                     };
                     self.drive_menu(intent).await;
-                    self.ui_status_sender.send(self.status.clone()).await;
+                    self.send_ui_status().await;
                     continue;
                 }
 
@@ -662,17 +539,13 @@ where
                             Direction::Clockwise => false,        // Clockwise decrements
                         };
 
-                        self.status.free_brew.adjust(increment);
-
-                        // Send command to update the group brew control target
-                        self.command_sender
-                            .send(self.status.free_brew.group_command(SingleGroup.as_index()))
-                            .await;
+                        let command = self.host.adjust_free_brew(increment);
+                        self.command_sender.send(command).await;
                     }
                     _ => {}
                 }
 
-                self.ui_status_sender.send(self.status.clone()).await;
+                self.send_ui_status().await;
                 }
                 RotaryEvent::Press => {
                     // Button was pressed
@@ -681,7 +554,7 @@ where
                 // below is the screens that are not menus.
                 if self.menu_open() {
                     self.drive_menu(MenuIntent::Activate).await;
-                    self.ui_status_sender.send(self.status.clone()).await;
+                    self.send_ui_status().await;
                     // The button's debounce, the same lockout as at the end of this arm:
                     // the next falling edge is not waited for until it has passed.
                     Timer::after_millis(300).await;
@@ -729,22 +602,10 @@ where
                         }
                     }
                     UIState::ManualBrew => {
-                        // Sync the targets to the measurements before switching, so the
-                        // incoming PID starts with ~0 error. Half of bumpless transfer; the
-                        // other half seeds the integral in the controller. See
-                        // `variegated_controller_lib::pump_transfer`.
-                        if let Some(group_status) = self.current_status.get_group_status(SingleGroup.as_index()) {
-                            self.status
-                                .free_brew
-                                .sync_from(&FreeBrewMeasurements::from_group_status(group_status));
-                        }
-
-                        self.status.free_brew.advance_mode();
-
-                        // Send command to update the group brew control target with new mode
-                        self.command_sender
-                            .send(self.status.free_brew.group_command(SingleGroup.as_index()))
-                            .await;
+                        // Bumpless: the host syncs the targets to the measurements before
+                        // switching. See `PanelHost::advance_free_brew_mode`.
+                        let command = self.host.advance_free_brew_mode();
+                        self.command_sender.send(command).await;
                     }
                     UIState::RoutineExecution => {
                         // Cancel the currently running routine
@@ -755,14 +616,27 @@ where
                         self.status.state = UIState::Idle(IdleSubState::NoMenuItemSelected);
                     }
                 }
-                self.ui_status_sender.send(self.status.clone()).await;
+                self.send_ui_status().await;
 
                 Timer::after_millis(300).await;
                 }
                 RotaryEvent::Status(status_update) => {
                     // Status update received - handle automatic UI switching
+                    let now_ms = Self::now_ms();
+                    self.host.update_status(&status_update, now_ms);
                     self.current_status = status_update;
-                    
+
+                    // The host closes the menu when the machine becomes busy underneath it --
+                    // a schedule or the web starting a routine, the brew switch thrown. A
+                    // service screen closed that way leaves its stop to send.
+                    if let Some(command) = self.host.take_pending_command() {
+                        self.command_sender.send(command).await;
+                    }
+                    if matches!(self.status.state, UIState::Menu(_)) && !self.menu_open() {
+                        self.status.state = UIState::Idle(IdleSubState::NoMenuItemSelected);
+                        self.send_ui_status().await;
+                    }
+
                     // Get current brewing state
                     let current_brewing = self.current_status
                         .get_group_status(SingleGroup.as_index())
@@ -770,23 +644,16 @@ where
 
                     let routine_running = self.current_status.routine_execution.is_some();
 
-                    // Handle automatic UI switching for Manual Brew entry
-                    if !self.previous_brewing_state && current_brewing && 
+                    // Handle automatic UI switching for Manual Brew entry. Nothing is sent:
+                    // the host has seeded the free brew from what the controller is set to.
+                    if !self.previous_brewing_state && current_brewing &&
                        !routine_running &&
                        !matches!(self.status.state, UIState::ManualBrew | UIState::RoutineExecution) {
                         warn!("Switching to Manual Brew mode due to brewing start");
-                        // Brewing just started, no routine running, switch to Manual Brew
                         self.status.state = UIState::ManualBrew;
-                        self.status.free_brew = FreeBrewState::default();
-
-                        // Set group control target to safe default (duty cycle 0 = Off)
-                        self.command_sender
-                            .send(self.status.free_brew.group_command(SingleGroup.as_index()))
-                            .await;
-                        
-                        self.ui_status_sender.send(self.status.clone()).await;
+                        self.send_ui_status().await;
                     }
-                    
+
                     // Handle automatic UI switching for Manual Brew exit
                     else if self.previous_brewing_state && !current_brewing &&
                             matches!(self.status.state, UIState::ManualBrew) &&
@@ -795,38 +662,25 @@ where
 
                         // Brewing just stopped, currently in Manual Brew, no routine running, return to idle
                         self.status.state = UIState::Idle(IdleSubState::NoMenuItemSelected);
-                        self.ui_status_sender.send(self.status.clone()).await;
+                        self.send_ui_status().await;
                     }
 
                     // Update previous brewing state for next iteration
                     self.previous_brewing_state = current_brewing;
 
-                    // A service screen's toggle and levels change without a press -- a fill
-                    // stopped by the controller, the machine switched on, the tank running
-                    // dry -- and the renderer only sees what is published. Re-resolve while a
-                    // menu is open, and send only when the screen actually changed, so the ten
-                    // statuses a second do not each wake the display.
                     if let Some(action) = self.service_action_receiver.try_changed() {
-                        self.service_action = action;
+                        self.host.set_service_action(action);
                     }
-                    if self.menu_open() && matches!(self.menu.top(), Some(MenuId::ServiceScreen(_))) {
-                        let before = match &self.status.state {
-                            UIState::Menu(screen) => Some(screen.clone()),
-                            _ => None,
-                        };
-                        self.publish_menu_screen();
-                        let changed = matches!(
-                            &self.status.state,
-                            UIState::Menu(screen) if before.as_ref() != Some(screen)
-                        );
-                        if changed {
-                            self.ui_status_sender.send(self.status.clone()).await;
-                        }
-                    }
+                    // Time-driven, at the status rate: the provisioning request's deadline,
+                    // for when no `Status` ever reports the radio changing. This panel has no
+                    // holds, so that is all it can return.
+                    let commands = self.host.tick(now_ms);
+                    self.send_all(commands).await;
+                    self.republish_menu_screen().await;
                 }
                 RotaryEvent::Configuration(configuration_update) => {
-                    // Configuration update received - store the latest configuration
-                    self.current_configuration = Some(configuration_update);
+                    // Configuration update received - hand it to the menu
+                    self.host.update_configuration(&configuration_update);
                     info!("Configuration updated");
                 }
             }
