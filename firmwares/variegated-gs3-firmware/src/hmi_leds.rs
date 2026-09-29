@@ -6,10 +6,9 @@
 //! to one scan line and puts green, red and blue on the matrix positions x0, x1 and x2, red on
 //! x1 as TI recommends. See the constants below for how the chips are set up for them.
 //!
-//! **What** each light shows is decided by the button task, which owns everything it depends
-//! on, and published on [`BUTTON_LIGHTS`]; the rule itself is
-//! [`variegated_gs3_panel::lights`], where it is host-tested. This task only renders it: the
-//! palette, the animation shapes, and the chips.
+//! **What** each light shows is decided by the panel host on the button task, and published on
+//! [`BUTTON_LIGHTS`]; the rule itself is [`variegated_menu_content::panel::lights`], where it
+//! is host-tested. This task only renders it: the palette, the animation shapes, and the chips.
 //!
 //! **Breathing and the hold effects run on the chips' own animation engines**, not on this
 //! task. The A drives its oscillator out on SYNC and the B follows it, and every start goes to
@@ -24,7 +23,7 @@ use embassy_futures::select::{select, Either};
 use embassy_sync::watch::Watch;
 use embassy_time::{Duration, Instant, Timer};
 use embedded_hal_async::i2c::I2c;
-use variegated_gs3_panel::lights::{ButtonLight, Effect, Tone, BUTTONS};
+use variegated_menu_content::panel::lights::{ButtonLight, Effect, Tone, BUTTONS};
 use variegated_hal::SyncSendRawMutex;
 use variegated_lp5813::{
     BoostVoltage, ClampVoltage, ClampWindow, Color, Deghost, DriveMode, Error, Lp5813,

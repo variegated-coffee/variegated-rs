@@ -123,17 +123,11 @@ pub struct OffView<'a> {
 }
 
 /// Whether the machine can be pulled on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum Readiness {
-    /// Both boilers within band.
-    Ready,
-    /// Still climbing.
-    Heating {
-        /// Seconds until ready, if anything can estimate it.
-        eta_seconds: Option<u32>,
-    },
-}
+///
+/// Defined beside the rule that decides it, in `variegated-menu-content`'s panel host, which
+/// the button lights share: one type, so the screen's READY and a button's colour cannot be two
+/// answers.
+pub use variegated_menu_content::panel::Readiness;
 
 /// Idle: laid out around the answer to the one question the state is asked.
 ///

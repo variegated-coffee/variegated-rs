@@ -546,7 +546,7 @@ pub fn panel_view<'a>(
             steam_temperature: steam.and_then(|boiler| boiler.temperature),
             steam_pressure: steam.and_then(|boiler| boiler.pressure),
             steam_target_bar: steam.map(|boiler| boiler.control_state.values.target_pressure),
-            readiness: crate::display_state::readiness(status),
+            readiness: variegated_menu_content::panel::lights::readiness(status),
         }),
 
         DisplayMode::Brewing => StateView::FreeBrew(FreeBrewView {

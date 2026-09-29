@@ -1,21 +1,18 @@
-//! What this firmware adds to the shared menu tree: a clock and two channels.
+//! What this firmware adds to the shared menu: its panel, its channels, and its wording.
 //!
-//! The tree itself — which menus exist, what is on them, and what activating a row does —
-//! moved to [`variegated_menu_content`], because neither firmware crate can host a test
-//! binary: both set `test = false` and depend on `embassy-rp`, so a menu written here is
-//! verified by pressing buttons on a machine. So did the capability answers the menu needs --
-//! whether a routine can run, whether the scale calibrates -- which are
-//! [`variegated_menu_content::capabilities`] now. Everything below is what could not go with
-//! them, and each of the two groups is here for a different reason.
+//! The tree itself — which menus exist, what is on them, and what activating a row does — is
+//! [`variegated_menu_content`], and so is the panel host behind it
+//! ([`variegated_menu_content::panel`]): status, holds, notices, the provisioning request,
+//! the lights. Neither firmware crate can host a test binary -- both set `test = false` and
+//! depend on `embassy-rp` -- so what lives there is tested and what lives here is verified by
+//! pressing buttons. What is left here:
 //!
-//! - **[`Notice`] and [`WifiRequest`] carry an `embassy_time::Instant`.** A host test binary
-//!   linking `embassy-time` without a driver fails on `_embassy_time_now`, which is the same
-//!   trap `variegated-buttons` avoids by taking milliseconds as a plain `u64`. These two are
-//!   deadlines rather than arithmetic, so there is nothing to gain by making them portable.
-//! - **The `Watch` aliases and [`MenuConfigSnapshot`] carry embassy-sync**, and name this
+//! - **The `Watch` aliases and [`MenuConfigSnapshot`]**, which carry embassy-sync and name this
 //!   firmware's own mutex and receiver count.
+//! - **This panel's wording** for a refusal: the TFT's line and the LCD's two rows.
+//! - **[`PANEL_ORIGIN_MAX`]**, from the crate that owns this panel's geometry.
 //!
-//! The re-exports below exist so `buttons.rs` and both renderers keep saying `crate::menu::`.
+//! The re-exports below exist so the button task and both renderers keep saying `crate::menu::`.
 
 // Named rather than a glob. A `pub use ...::tree::*` leaves the crate's whole surface reachable
 // as `crate::menu::`, where a firmware-local item of the same name would shadow it silently.
@@ -29,34 +26,17 @@ pub use variegated_menu_content::tree::{
     MenuValue, LIST_FUNCTION_ROUTINES, MENU_VISIBLE_ROWS,
 };
 
-use embassy_time::{Duration, Instant};
-use variegated_controller_lib::command::shot::RefusalReason;
 use variegated_controller_types::bluetooth::BluetoothPeripheralList;
 use variegated_controller_types::panel::{PanelDataPoints, PanelOrigin};
-use variegated_controller_types::ImprovState;
+use variegated_controller_types::RefusalReason;
 use variegated_machine_menu::ScheduleRows;
-
-/// How long the value column waits for `Status` to confirm a provisioning command.
-///
-/// The confirmation normally arrives in about a second, on the next `CommsStatus`. This is
-/// the escape hatch for the case where it never arrives at all: the controller refuses
-/// `OpenWifiProvisioningWindow` outright while the machine is busy -- steaming counts, and
-/// the menu is *not* gated on steaming -- and can also drop it when the channel is full or
-/// when the machine has no provisioning path. None of those reply, so without a deadline the
-/// row would read "..." until the user left the menu.
-///
-/// Falling back to the real state is the correct reading of a refused command, so the cost
-/// of this firing is nil. Five seconds rather than the ten a pure failsafe would use, at
-/// Magnus's call: the recovery is worth more here than the margin.
-const WIFI_REQUEST_TIMEOUT_MS: u64 = 5_000;
 
 /// How far the panel's trim may travel: the panel's size minus its window's.
 ///
 /// [`MenuContext`] takes this rather than reading it, because the crate that owns the
 /// geometry is `variegated-gs3-panel` -- a TFT-only crate the shared menu must not depend on,
-/// since the Silvia would then link a 428x168 design it has no panel for. Naming it here is
-/// the same boundary the four capability wrappers above cross: this firmware asks the crate
-/// that knows, and hands the answer over.
+/// since the Silvia would then link a 428x168 design it has no panel for. So this firmware
+/// asks the crate that knows, and hands the answer over.
 ///
 /// Unconditional rather than `#[cfg(feature = "tft-display")]`, because `tft-display` is in
 /// this crate's default set and every gate configuration adds to those rather than replacing
@@ -76,80 +56,35 @@ const _: () = {
     assert!(variegated_gs3_panel::Window::MAX_ORIGIN.y <= u8::MAX as i32);
 };
 
-// `GsMenu` was this firmware's alias for the shared `MenuStack`. Nothing names it any more:
-// `MenuSnapshot` carries the whole `MenuMachine`, which owns the stack along with the editor
-// and the dialled values, so the three are published together rather than copied out
-// separately and reassembled by each reader.
+/// Which panel this is, for the shared tree and the panel host.
+///
+/// A `const` rather than a feature on the shared crate: both espresso firmwares are in
+/// `default-members`, so a bare `cargo build` compiles them in one cargo invocation and
+/// resolver 2 would unify a per-machine feature across both binaries. See
+/// `variegated-menu-content`'s crate docs.
+///
+/// The GS3's profile, with the two fields that depend on what this build has fitted: the
+/// EyeSPI HMI board's button lights, and the carrier's on-board button driving a PWM steam
+/// valve. The features are this firmware's, so reading them here unifies nothing.
+pub(crate) const PANEL: variegated_menu_content::MenuProfile = variegated_menu_content::MenuProfile {
+    button_lights: cfg!(feature = "eyespi-hmi"),
+    steam_valve_button: cfg!(feature = "pwm-steam-valve"),
+    ..variegated_menu_content::MenuProfile::GS3
+};
 
-/// What the button task publishes for the displays to draw.
+/// What the button task publishes for the displays to draw: the panel host's snapshot.
 ///
-/// Navigation plus the state the renderers cannot derive. It is deliberately *not* a rendered
-/// view: the value column is still computed per frame from live `Status`, which is what lets
-/// `OFF` become `ON` about a second after activation with no button pressed in between.
-///
-/// **`Eq` is gone and `PartialEq` stays**, because an in-progress edit is an `f32`. The
-/// publish-on-change test in `button_controller_task` is `!=`, so `PartialEq` is all it ever
-/// needed; and `Adjustable` maps NaN to its minimum, so a value here can never fail to
-/// compare equal to itself and pin the watch into republishing every iteration.
-#[derive(Debug, Clone, Copy, PartialEq, Default, defmt::Format)]
-pub struct MenuSnapshot {
-    /// Where the user is, what is half-edited, and what has been dialled in.
-    ///
-    /// The whole machine rather than its three fields copied out separately. It is `Copy` and
-    /// free of clocks and channels precisely so that it can ride this watch, and carrying it
-    /// whole is what lets a display task ask it for a [`variegated_menu_content::MenuScreen`]
-    /// -- which is the same question the button task asks, answered by the same code.
-    pub state: variegated_menu_content::MenuMachine,
-    /// Whether a provisioning command is still unconfirmed. See [`MenuContext::wifi_pending`].
-    pub wifi_pending: bool,
-    /// A refusal the operator should see, and when to stop showing it.
-    ///
-    /// **Not menu state**, and it is here anyway because this is the only thing the button
-    /// task publishes to both displays. A gesture that is refused produces no `Status` change
-    /// -- that is the whole point, nothing happened -- so the displays have no other way to
-    /// learn a button was pressed. A watch of its own is the documented alternative
-    /// (`main.rs`, beside `MENU_CONFIG_WATCH`), and the reason given there is a `heapless::Vec`
-    /// payload waking a render loop for nothing; this is four bytes that *should* wake it.
-    ///
-    /// The button task sets it and does not clear it. Each display compares the deadline
-    /// itself, exactly as `DisplayState::dose_popup_active` already does, so taking it down
-    /// costs no second publish.
-    pub notice: Option<Notice>,
-    /// The service operation the controller is running, as it last published.
-    ///
-    /// Here for [`Self::notice`]'s reason: this is the one thing the button task publishes to
-    /// both displays, and the service screen's toggle has to read the same answer on all three
-    /// sides. The button task holds the controller's watch receiver; the displays do not.
-    pub service_action: Option<variegated_controller_types::ServiceAction>,
-    /// Which panel buttons are down, read raw -- before the recognizer's debounce -- while the
-    /// button test is showing, and empty otherwise.
-    ///
-    /// Here for [`Self::notice`]'s reason too. Empty outside the test so that ordinary button
-    /// use does not republish the menu to both displays on every edge.
-    pub buttons: variegated_buttons::ButtonSet,
-}
+/// Navigation plus the state the renderers cannot derive -- a refusal to show, the running
+/// service operation, the button test's raw buttons. See
+/// [`variegated_menu_content::panel::PanelSnapshot`].
+pub type MenuSnapshot = variegated_menu_content::panel::PanelSnapshot;
 
-/// Something the machine refused to do, for the panel to say so.
-///
-/// Carries [`RefusalReason`] rather than a second enum of its own. The decision and the wording
-/// are genuinely different concerns -- one is arithmetic on a reading, tested in
-/// `variegated-controller-lib` where a test binary can run, and the other is two strings with a
-/// width budget -- but they are not two *vocabularies*, and a parallel enum here would be one
-/// more mapping to keep in step for nothing.
-///
-/// That argument is why the enum *widened* when the empty-tank interlock needed to say it had
-/// refused, rather than gaining a neighbour: this type did not have to change at all.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, defmt::Format)]
-pub struct Notice {
-    /// Why the machine refused.
-    pub refusal: RefusalReason,
-    /// When the displays should stop drawing it.
-    pub until: Instant,
-}
+/// A refusal to show, and until when, in `Instant::now().as_millis()`.
+pub use variegated_menu_content::panel::Notice;
 
 /// The line the graphical panel draws. Uppercase, like every word on that panel.
 ///
-/// Here rather than on [`DoseRefusal`] because it is this panel's wording: the character LCD
+/// Here rather than on [`RefusalReason`] because it is this panel's wording: the character LCD
 /// below needs different strings for the same refusal, and a shared crate should not be
 /// choosing between them.
 pub const fn notice_panel_line(refusal: RefusalReason) -> &'static str {
@@ -177,45 +112,6 @@ pub const fn notice_lcd_rows(refusal: RefusalReason) -> (&'static str, &'static 
         // each, hand-counted like their neighbours -- the padding is the contract, because
         // `pad_or_truncate_to_16` cuts from the right and would eat the row rather than fail.
         RefusalReason::TankEmpty => (" Water refused  ", "   Tank empty   "),
-    }
-}
-
-impl MenuSnapshot {
-    /// Nothing open, nothing outstanding.
-    pub fn closed() -> Self {
-        Self {
-            state: variegated_menu_content::MenuMachine::closed(),
-            wifi_pending: false,
-            notice: None,
-            service_action: None,
-            buttons: variegated_buttons::ButtonSet::EMPTY,
-        }
-    }
-}
-
-/// A provisioning command that has been sent and not yet confirmed by a `Status`.
-#[derive(Debug, Clone, Copy)]
-pub struct WifiRequest {
-    /// What `improv` read when the command went out. Any change to it is the confirmation --
-    /// which direction does not matter, and reading it this way means an unexpected state
-    /// clears the row rather than pinning it.
-    improv_at_request: ImprovState,
-    /// When to give up waiting.
-    deadline: Instant,
-}
-
-impl WifiRequest {
-    /// Start waiting, from the state the machine was in when the command was sent.
-    pub fn new(improv_at_request: ImprovState, now: Instant) -> Self {
-        Self {
-            improv_at_request,
-            deadline: now + Duration::from_millis(WIFI_REQUEST_TIMEOUT_MS),
-        }
-    }
-
-    /// Whether this request is still waiting, given the latest `improv` and the time.
-    pub fn is_outstanding(&self, improv: ImprovState, now: Instant) -> bool {
-        improv == self.improv_at_request && now < self.deadline
     }
 }
 

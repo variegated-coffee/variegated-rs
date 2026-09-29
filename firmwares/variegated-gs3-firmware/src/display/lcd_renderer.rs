@@ -456,7 +456,7 @@ impl LcdDisplayState {
             self.shared_state.menu.service_action,
         );
 
-        let Some(screen) = self.shared_state.menu.state.screen(&data, &crate::buttons::PANEL)
+        let Some(screen) = self.shared_state.menu.state.screen(&data, &crate::menu::PANEL)
         else {
             return (BLANK.to_string(), BLANK.to_string()).into();
         };

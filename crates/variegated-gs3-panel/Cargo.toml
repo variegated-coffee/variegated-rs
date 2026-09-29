@@ -12,6 +12,10 @@ license = "MIT OR Apache-2.0"
 # turn defmt on by itself.
 defmt = { workspace = true, optional = true }
 
+# For `Readiness` alone, which is defined beside the rule that decides it -- see `view.rs`.
+# `default-features = false` so this crate's `defmt` stays opt-in.
+variegated-menu-content = { version = "0.1.0", path = "../variegated-menu-content", default-features = false }
+
 embedded-graphics.workspace = true
 embedded-graphics-core.workspace = true
 u8g2-fonts.workspace = true
@@ -25,7 +29,7 @@ png = "0.18"
 
 [features]
 default = []
-defmt = ["dep:defmt"]
+defmt = ["dep:defmt", "variegated-menu-content/defmt"]
 # Every state and variant with the specification's own numbers in it. Compiled by `cargo
 # test` regardless -- the layout tests assert on them -- and by the preview example, which
 # names it in `required-features` so a plain `cargo test` does not build it.

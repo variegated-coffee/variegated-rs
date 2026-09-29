@@ -276,7 +276,7 @@ impl GraphicalDisplayState {
         const MENU_TRACK_HEIGHT: u32 = (MENU_ROW_HEIGHT * MENU_VISIBLE_ROWS as i32) as u32;
 
         let data = self.shared_state.menu_data();
-        let Some(screen) = self.shared_state.menu.state.screen(&data, &crate::buttons::PANEL)
+        let Some(screen) = self.shared_state.menu.state.screen(&data, &crate::menu::PANEL)
         else {
             return Ok(());
         };

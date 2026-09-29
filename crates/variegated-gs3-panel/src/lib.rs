@@ -43,7 +43,6 @@ mod draw;
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
 pub mod geometry;
-pub mod lights;
 pub mod marks;
 pub mod overlays;
 pub mod palette;
