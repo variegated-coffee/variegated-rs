@@ -46,6 +46,7 @@ fn menus(shape: &Shape) -> AllocVec<MenuId> {
     for action in ServiceAction::ALL {
         out.push(MenuId::ServiceScreen(action));
     }
+    out.push(MenuId::ButtonTest);
 
     if let Some(index) = shape.a_routine_index() {
         out.push(MenuId::RoutineParameters(index));

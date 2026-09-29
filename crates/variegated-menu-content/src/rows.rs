@@ -135,7 +135,7 @@ pub fn rows(menu: MenuId, data: &MenuData, profile: &MenuProfile) -> RowSet {
         | MenuId::Water
         | MenuId::Service => {
             for (position, item) in fixed_items(menu).iter().enumerate() {
-                if !offered(item.kind, data) {
+                if !offered(item.kind, data, profile) {
                     continue;
                 }
                 let _ = out.push(RowRef::Item(position as u8));
@@ -181,7 +181,8 @@ pub fn rows(menu: MenuId, data: &MenuData, profile: &MenuProfile) -> RowSet {
         | MenuId::EditBrewTarget
         | MenuId::EditPanelOriginX
         | MenuId::EditPanelOriginY
-        | MenuId::EditScheduleTime(_) => {}
+        | MenuId::EditScheduleTime(_)
+        | MenuId::ButtonTest => {}
     }
 
     out
@@ -197,7 +198,12 @@ pub fn rows(menu: MenuId, data: &MenuData, profile: &MenuProfile) -> RowSet {
 ///
 /// It no longer matters that the two calibration rows are last. `SCALE_CALIBRATION_ROWS` and
 /// the `scale_items` subslice are gone with the constraint that produced them.
-fn offered(kind: MenuItemKind, data: &MenuData) -> bool {
+fn offered(kind: MenuItemKind, data: &MenuData, profile: &MenuProfile) -> bool {
+    // Not a fact about the machine but about the panel: one without a Return to hold could
+    // open the button test and never leave it.
+    if kind == MenuItemKind::OpenButtonTest {
+        return profile.button_test;
+    }
     if kind.is_calibration() {
         return data.scale_calibration.is_offered();
     }

@@ -719,3 +719,88 @@ fn leaving_a_service_screen_stops_the_operation() {
         );
     }
 }
+
+/// Open the Service list and activate its Button test row. `None` if the row is not offered.
+fn open_button_test(
+    machine: &mut MenuMachine,
+    shape: &Shape,
+    profile: &MenuProfile,
+) -> Option<(AllocVec<MenuEffect>, AllocVec<MachineCommand>)> {
+    machine.handle_open(MenuId::Service);
+    activate_row(machine, shape, profile, MenuItemKind::OpenButtonTest)
+}
+
+/// The button test swallows every short press and is left by holding Return. The Silvia has no
+/// Return and no hold, so it could never leave; it is not offered there.
+#[test]
+fn the_button_test_is_offered_only_on_a_panel_that_can_leave_it() {
+    let shape = shape_named("populated");
+
+    let mut machine = MenuMachine::closed();
+    assert!(open_button_test(&mut machine, &shape, &MenuProfile::GS3).is_some());
+
+    let silvia = MenuProfile::for_machine(Machine::Silvia);
+    let mut machine = MenuMachine::closed();
+    assert!(open_button_test(&mut machine, &shape, &silvia).is_none());
+}
+
+/// It runs nothing, so unlike the service operations it opens whatever the machine is doing.
+#[test]
+fn the_button_test_opens_with_the_machine_on() {
+    // "populated" is a machine that is on.
+    let shape = shape_named("populated");
+    let mut machine = MenuMachine::closed();
+    let (effects, commands) = open_button_test(&mut machine, &shape, &MenuProfile::GS3).unwrap();
+    assert!(commands.is_empty());
+    assert!(effects.is_empty(), "{effects:?}");
+    assert_eq!(machine.top(), Some(MenuId::ButtonTest));
+}
+
+/// Every short press shows on the screen as a pressed button, so none of them may navigate --
+/// Return included, and button 3's hold, which the firmware still reports.
+#[test]
+fn the_button_test_ignores_every_short_press() {
+    let shape = shape_named("populated");
+    let mut machine = MenuMachine::closed();
+    open_button_test(&mut machine, &shape, &MenuProfile::GS3).unwrap();
+
+    let presses = [
+        MenuIntent::Previous,
+        MenuIntent::Next,
+        MenuIntent::Activate,
+        MenuIntent::ActivateHold,
+        MenuIntent::Back,
+    ];
+    let (effects, commands) = drive(&mut machine, &shape, &MenuProfile::GS3, &presses);
+    assert!(effects.is_empty(), "{effects:?}");
+    assert!(commands.is_empty());
+    assert_eq!(machine.top(), Some(MenuId::ButtonTest));
+}
+
+/// Holding Return leaves it, back to the Service list, and sends nothing: there is no
+/// operation to stop.
+#[test]
+fn holding_return_leaves_the_button_test() {
+    let shape = shape_named("populated");
+    let mut machine = MenuMachine::closed();
+    open_button_test(&mut machine, &shape, &MenuProfile::GS3).unwrap();
+
+    let (_, commands) = drive(&mut machine, &shape, &MenuProfile::GS3, &[MenuIntent::BackHold]);
+    assert!(commands.is_empty());
+    assert_eq!(machine.top(), Some(MenuId::Service));
+}
+
+/// Anywhere else, holding Return does nothing. The firmware only sends it on the button test,
+/// but a screen must not act on a gesture it never advertised.
+#[test]
+fn holding_return_elsewhere_does_nothing() {
+    let shape = shape_named("populated");
+    for menu in [MenuId::Service, MenuId::EditBrewTemperature, MenuId::EditScheduleTime(0)] {
+        let mut machine = MenuMachine::closed();
+        machine.handle_open(menu);
+        let (effects, commands) =
+            drive(&mut machine, &shape, &MenuProfile::GS3, &[MenuIntent::BackHold]);
+        assert!(effects.is_empty() && commands.is_empty(), "{menu:?}");
+        assert_eq!(machine.top(), Some(menu));
+    }
+}

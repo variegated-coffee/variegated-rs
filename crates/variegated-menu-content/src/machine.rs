@@ -59,6 +59,10 @@ pub enum MenuIntent {
     /// Back one level. On a panel with no back control this never arrives: leaving is a
     /// [`RowRef::Back`] row, and pressing it is an ordinary [`Self::Activate`].
     Back,
+    /// Back, held. The only way out of [`MenuId::ButtonTest`], which takes every short press as
+    /// a button to show; nothing anywhere else. Never arrives on a panel whose
+    /// [`MenuProfile::holds`] is false.
+    BackHold,
     /// Open the menu at this screen. Refused if one is already open.
     Open(MenuId),
     /// Leave entirely, from any depth.
@@ -309,6 +313,10 @@ impl MenuMachine {
                     MenuKind::List => self.handle_list(intent, id, data, ctx, profile),
                     MenuKind::NumberEditor => self.handle_number(intent, id, ctx, profile),
                     MenuKind::TimeEditor => self.handle_time(intent, id, profile),
+                    MenuKind::ButtonTest => match intent {
+                        MenuIntent::BackHold => self.pop(),
+                        _ => MenuOutcome::nothing(),
+                    },
                 }
             }
         }
@@ -369,7 +377,7 @@ impl MenuMachine {
                     if held { activate_hold(&row, ctx) } else { activate(&row, ctx) };
                 self.apply(activation, data, is_wifi, held)
             }
-            MenuIntent::Open(_) | MenuIntent::Close => MenuOutcome::nothing(),
+            MenuIntent::BackHold | MenuIntent::Open(_) | MenuIntent::Close => MenuOutcome::nothing(),
         }
     }
 
@@ -483,7 +491,7 @@ impl MenuMachine {
                 EditorAction::Commit => self.confirm_number(id, ctx),
                 EditorAction::Cancel => self.pop(),
             },
-            MenuIntent::Open(_) | MenuIntent::Close => MenuOutcome::nothing(),
+            MenuIntent::BackHold | MenuIntent::Open(_) | MenuIntent::Close => MenuOutcome::nothing(),
         }
     }
 
@@ -560,7 +568,7 @@ impl MenuMachine {
                 }
             }
             MenuIntent::Back => self.commit_time(index),
-            MenuIntent::Open(_) | MenuIntent::Close => MenuOutcome::nothing(),
+            MenuIntent::BackHold | MenuIntent::Open(_) | MenuIntent::Close => MenuOutcome::nothing(),
         }
     }
 

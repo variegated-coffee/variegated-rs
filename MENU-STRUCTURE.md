@@ -94,6 +94,7 @@ the machine, such as refilling a drained boiler. §3.3 has the tree and the rule
 - The operations run only while the machine is **Off**, and the rows read `n/a` otherwise.
 - Leaving a service screen stops its operation. There is no timeout, by decision.
 - `Steam fill` and `Tea valve` are gated on the machine definition, as `Water` is on the tank.
+- `Button test` is the exception to all three rules above, and is GS3-only.
 - The 80% brew fill duty is a mechanism constant, not a setting, by the line quoted above.
 
 The organising question is **not** "what settings does the machine have". It is:
@@ -390,7 +391,8 @@ Service
 ├── Brew fill          >    screen   group solenoid open, pump 80%; shows the tank
 ├── Steam fill         >    screen   fill solenoid, pump full; shows tank and boiler  †
 ├── Brew valve         >    screen   group solenoid open, pump off
-└── Tea valve          >    screen   tea solenoid open, pump off                      †
+├── Tea valve          >    screen   tea solenoid open, pump off                      †
+└── Button test        >    screen   which panel buttons read down, raw               ‡
 
 <service screen>
 └── Brew fill        OFF    toggle   3 starts and stops; 4 stops and goes back
@@ -398,6 +400,14 @@ Service
 
 † only where the machine definition declares the actuator: a fill mechanism on boiler 1, or a
 water tap with a solenoid valve.
+
+‡ GS3 only, by `MenuProfile::button_test`. It is not an operation, so none of the rules below
+apply to it: it opens in any mode and runs nothing. It is for finding a bad contact, so it shows
+each button's raw reading, before the debounce. Every short press shows as a pressed button
+instead of navigating, so the screen is left only by **holding 4**, for 1.5 s from finger-down
+like the panel's other deliberate holds (`MenuIntent::BackHold`). The Silvia has no Return and
+no hold, so it could never leave the screen, and is not offered it. A Bluetooth dial can open it
+but can't leave it: its Return is a short press.
 
 The purpose is maintenance with the heaters off, such as filling a boiler after it has been
 drained, when running the element would risk damaging it.

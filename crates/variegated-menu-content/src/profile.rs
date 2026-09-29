@@ -92,7 +92,8 @@ const fn wraps(machine: Machine) -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(feature = "defmt", derive(defmt::Format))]
 pub struct MenuProfile {
-    /// Which machine this is. The only field the tree's row visibility consults.
+    /// Which machine this is. With [`Self::button_test`], one of the two fields the tree's row
+    /// visibility consults.
     pub machine: Machine,
     /// Rows on screen at once.
     pub visible_rows: usize,
@@ -122,6 +123,12 @@ pub struct MenuProfile {
     /// The GS3's TFT does. The 2x16 LCD and the 128x64 OLED do not, and a hint they cannot
     /// draw must not be a string they have to decide to ignore.
     pub hints: bool,
+    /// Whether the Service menu offers the button test.
+    ///
+    /// The test takes every short press as a button to show, so it is left only by holding
+    /// Return. That needs both [`Self::back_control`] and [`Self::holds`], and a panel of
+    /// buttons worth testing -- the GS3's. The Silvia has an encoder and a push.
+    pub button_test: bool,
 }
 
 impl MenuProfile {
@@ -149,6 +156,7 @@ impl MenuProfile {
                 holds: true,
                 number_editor_back: EditorAction::Cancel,
                 hints: true,
+                button_test: true,
             },
             Machine::Silvia => Self {
                 machine,
@@ -162,6 +170,7 @@ impl MenuProfile {
                 // field and not a change to what that field means.
                 number_editor_back: EditorAction::Cancel,
                 hints: false,
+                button_test: false,
             },
         }
     }

@@ -155,6 +155,11 @@ pub enum MenuId {
     /// applies unchanged -- Select toggles, Back leaves, and a panel without a back control gets
     /// its `<-` row. Leaving it stops the operation; see `MenuMachine::pop`.
     ServiceScreen(ServiceAction),
+    /// Which panel buttons are down right now, read raw, for finding a bad contact.
+    ///
+    /// Its own kind, [`MenuKind::ButtonTest`], because every short press has to show as a
+    /// pressed button rather than navigate. Left by holding Return.
+    ButtonTest,
 }
 
 /// What shape of screen a frame is, which is what decides what buttons 1-4 do.
@@ -173,6 +178,8 @@ pub enum MenuKind {
     NumberEditor,
     /// One time. 1 and 2 move a field, 3 switches field, **4 commits** -- there is no cancel.
     TimeEditor,
+    /// The panel's buttons, drawn as they are. No short press does anything; holding 4 leaves.
+    ButtonTest,
 }
 
 impl MenuId {
@@ -199,6 +206,7 @@ impl MenuId {
             | MenuId::ScheduleItem(_)
             | MenuId::Service
             | MenuId::ServiceScreen(_) => MenuKind::List,
+            MenuId::ButtonTest => MenuKind::ButtonTest,
         }
     }
 
@@ -338,6 +346,9 @@ pub enum MenuItemKind {
     ///
     /// Refused unless the machine is Off, which is the only mode the controller runs one in.
     OpenServiceScreen(ServiceAction),
+    /// Opens the button test. Only on a panel whose [`MenuProfile::button_test`] is set, and in
+    /// any mode: it runs nothing.
+    OpenButtonTest,
     /// Leaves the current menu; at the root that closes it.
     Exit,
 }
@@ -418,10 +429,10 @@ const ROOT_ITEMS: &[MenuItem] = &[
     MenuItem { label: "Exit menu", kind: MenuItemKind::Exit },
 ];
 
-/// Maintenance operations, each opening a screen with one toggle.
+/// Maintenance operations, each opening a screen with one toggle, and the button test.
 ///
 /// The two that need a fill solenoid or a tea solenoid are hidden on a machine without one --
-/// see [`crate::service`].
+/// see [`crate::service`] -- and the button test on a panel that could not leave it.
 pub(crate) const SERVICE_ITEMS: &[MenuItem] = &[
     MenuItem {
         label: crate::service::label(ServiceAction::BrewBoilerFill),
@@ -439,6 +450,7 @@ pub(crate) const SERVICE_ITEMS: &[MenuItem] = &[
         label: crate::service::label(ServiceAction::OpenTeaSolenoid),
         kind: MenuItemKind::OpenServiceScreen(ServiceAction::OpenTeaSolenoid),
     },
+    MenuItem { label: "Button test", kind: MenuItemKind::OpenButtonTest },
 ];
 
 /// One schedule's three rows, and only three.
@@ -989,6 +1001,7 @@ pub fn title<'a>(menu: MenuId, data: &MenuData<'a>) -> &'a str {
         MenuId::EditScheduleTime(_) => "Time",
         MenuId::Service => "Service",
         MenuId::ServiceScreen(action) => crate::service::label(action),
+        MenuId::ButtonTest => "Button test",
     }
 }
 
@@ -1492,6 +1505,7 @@ pub fn value(row: &MenuRow, ctx: &MenuContext) -> Option<MenuValue> {
             | MenuItemKind::ScheduleRecurrence
             | MenuItemKind::ScheduleEnabled
             | MenuItemKind::OpenService
+            | MenuItemKind::OpenButtonTest
             | MenuItemKind::Exit => None,
             // `n/a` unless the machine is Off, because opening the screen is refused then --
             // `StartFreeBrew`'s rule, inverted.
@@ -1956,6 +1970,7 @@ pub fn activate(row: &MenuRow, ctx: &MenuContext) -> MenuActivation {
             MenuItemKind::OpenServiceScreen(action) => {
                 MenuActivation::Enter(MenuId::ServiceScreen(action))
             }
+            MenuItemKind::OpenButtonTest => MenuActivation::Enter(MenuId::ButtonTest),
             MenuItemKind::Exit => MenuActivation::Pop,
         },
 
@@ -2188,7 +2203,8 @@ pub fn confirm_editor(menu: MenuId, value: f32, config: &MenuConfig) -> Option<M
         | MenuId::Schedules
         | MenuId::ScheduleItem(_)
         | MenuId::Service
-        | MenuId::ServiceScreen(_) => None,
+        | MenuId::ServiceScreen(_)
+        | MenuId::ButtonTest => None,
     }
 }
 
