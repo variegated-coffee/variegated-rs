@@ -17,12 +17,18 @@ pub const PRESS_AND_HOLD_THRESHOLD_MS: u64 = 500;
 /// burst of edges and every edge wakes the interrupt path, so a rule counting consecutive
 /// samples is satisfied inside a millisecond by exactly what it exists to reject.
 ///
-/// 10 ms is chosen against two numbers. Tactile switch bounce settles in about 1-5 ms, so
-/// this clears it with margin; and it is one polling interval, so a reading that survives it
-/// has been seen by a poll rather than only by an interrupt burst. It costs nothing visible:
-/// a press is not reported until the 50 ms settling window closes anyway, and the hold clock
-/// is dated from when the reading *began*, not from when it was confirmed.
-pub const CONFIRM_DELAY_MS: u64 = 10;
+/// 30 ms is measured, not taken from a datasheet. It was 10 ms while the carrier's panel had a
+/// capacitor at each button to filter it; the EyeSPI HMI board has none, and on it a release
+/// bounced back to "pressed" for 8 ms, and a button dropped out for up to 27 ms just after it
+/// landed. 30 ms clears the longest of those. It is also at least one 10 ms polling interval,
+/// so a reading that survives it has been seen by a poll rather than only by an interrupt
+/// burst.
+///
+/// What it costs: a press is reported 30 ms after release rather than 10, and a tap shorter
+/// than 30 ms is not seen at all. The start of a press costs nothing, since the 50 ms settling
+/// window is longer, and neither does a hold, whose clock is dated from when the reading
+/// *began* rather than from when it was confirmed.
+pub const CONFIRM_DELAY_MS: u64 = 30;
 
 /// A set of buttons, bit-packed.
 ///
@@ -424,7 +430,10 @@ mod tests {
 
     #[test]
     fn a_tap_shorter_than_the_settling_window_still_presses() {
-        let events = run(&[(0, B5), (20, 0), (120, 0)]);
+        // Long enough to confirm, which is the floor on any tap, and short of the window.
+        let tap = CONFIRM_DELAY_MS + 10;
+        assert!(tap < SETTLING_DELAY_MS);
+        let events = run(&[(0, B5), (tap, 0), (tap + 100, 0)]);
         assert_eq!(events, vec![ButtonEvent::Press(set(B5))]);
     }
 
@@ -511,6 +520,26 @@ mod tests {
             run_samples(&schedule),
             vec![ButtonEvent::Press(set(B5))],
             "a one-sample dropout must not split one press into two",
+        );
+    }
+
+    #[test]
+    fn a_dropout_as_long_as_the_hmi_boards_does_not_split_a_press() {
+        // Measured on the EyeSPI HMI board, which has no capacitor at its buttons: a button
+        // read as released for 27 ms, over interrupts and polls, and came back. Placed after
+        // the settling window, where nothing else absorbs it, a dropout that confirmed would
+        // end the press there and start a second one.
+        let mut schedule = vec![(0, 0)];
+        schedule.extend(steady(10, 100, B3));
+        schedule.push((101, 0));
+        schedule.extend(steady(110, 120, 0));
+        schedule.push((128, B3));
+        schedule.extend(steady(130, 250, B3));
+        schedule.extend(steady(260, 350, 0));
+        assert_eq!(
+            run_samples(&schedule),
+            vec![ButtonEvent::Press(set(B3))],
+            "a 27 ms dropout must not split one press into two",
         );
     }
 
