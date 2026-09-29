@@ -20,8 +20,10 @@
 #[cfg(test)]
 extern crate std;
 
+mod hold;
 mod recognizer;
 
+pub use hold::{HoldTimer, HOLD_EVENT_OFFSET_MS};
 pub use recognizer::{
     ButtonEvent, ButtonEventRecognizer, ButtonSet, PRESS_AND_HOLD_THRESHOLD_MS,
     SETTLING_DELAY_MS,
