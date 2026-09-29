@@ -138,7 +138,8 @@ use variegated_mcp230xx::{Port, InterruptMode};
 /// The expander the six buttons are read through.
 ///
 /// The carrier's MCP23017 at 0x20 on the internal bus, or with `eyespi-hmi` the HMI board's
-/// MCP23008 at 0x27 on the Qwiic bus. Buttons are pins 0-5 of port A on both, and every call
+/// MCP23008 at 0x20 on the Qwiic bus. Buttons are pins 0-5 of port A on both -- in opposite
+/// orders, which [`button_set_from_port_a`] undoes -- and every call
 /// this task makes is one the driver offers for either chip, so the chip is this alias and
 /// nothing else. An alias rather than a generic because an embassy task cannot be generic.
 #[cfg(not(feature = "eyespi-hmi"))]
@@ -266,7 +267,14 @@ const ACTIVE_BUTTON_MASK: u8 = 0b0011_1111;
 const ACTIVE_BUTTON_MASK: u8 = 0b1011_1111;
 
 /// Read a sample from Port A, dropping the pins this build does not act on.
+///
+/// The EyeSPI HMI board wires its buttons the other way round from the carrier: BTN_1 is on
+/// GP5 and BTN_6 on GP0. Its sample is mirrored across the six button pins here, so that
+/// everything from here on sees button n as bit n-1 on either board. GP6 and GP7 are not
+/// connected there, and read as released.
 fn button_set_from_port_a(sample: u8) -> ButtonSet {
+    #[cfg(feature = "eyespi-hmi")]
+    let sample = (sample.reverse_bits() >> 2) | 0b1100_0000;
     ButtonSet::from_active_low(sample, ACTIVE_BUTTON_MASK)
 }
 
@@ -597,6 +605,14 @@ pub struct ButtonEventHandler {
     /// routine 2, and a hold there has never meant anything; giving it a meaning in one mode
     /// only is what keeps it from colliding with that.
     button_3_hold_start: Option<Instant>,
+    /// When the current hold of exactly button 4 started, for leaving the button test.
+    ///
+    /// **Armed only while the button test is showing**, which takes every short press as a
+    /// button to show and so has no other way out.
+    button_4_hold_start: Option<Instant>,
+    /// The panel buttons down in the latest sample, raw -- not the recognizer's debounced
+    /// reading -- for the button test.
+    raw_buttons: ButtonSet,
     /// When the current hold of exactly button 5 started, for the menu long hold.
     button_5_hold_start: Option<Instant>,
     /// When the current hold of exactly button 6 started, for the dose-tag long hold.
@@ -669,6 +685,8 @@ impl ButtonEventHandler {
             pending_command: None,
             bluetooth: None,
             button_3_hold_start: None,
+            button_4_hold_start: None,
+            raw_buttons: ButtonSet::EMPTY,
             button_5_hold_start: None,
             button_6_hold_start: None,
             pending_dose: None,
@@ -1116,6 +1134,7 @@ impl ButtonEventHandler {
 
     fn clear_hold_deadlines(&mut self) {
         self.button_3_hold_start = None;
+        self.button_4_hold_start = None;
         self.button_5_hold_start = None;
         self.button_6_hold_start = None;
     }
@@ -1143,7 +1162,17 @@ impl ButtonEventHandler {
             wifi_pending: self.wifi_request.is_some(),
             notice: self.notice,
             service_action: self.service_action,
+            buttons: if self.menu.top() == Some(MenuId::ButtonTest) {
+                self.raw_buttons
+            } else {
+                ButtonSet::EMPTY
+            },
         }
+    }
+
+    /// Record the latest raw sample, for the button test.
+    pub fn set_raw_buttons(&mut self, buttons: ButtonSet) {
+        self.raw_buttons = buttons;
     }
 
     /// Open the menu, if the machine is in a state to have one opened.
@@ -1338,6 +1367,8 @@ impl ButtonEventHandler {
         if self.menu.is_open() {
             if buttons == SET_ROUTINE_2 {
                 self.button_3_hold_start = Some(now);
+            } else if buttons == SET_ROUTINE_3 && self.menu.top() == Some(MenuId::ButtonTest) {
+                self.button_4_hold_start = Some(now);
             }
             return;
         }
@@ -1632,6 +1663,21 @@ impl ButtonEventHandler {
             self.button_6_hold_start = None;
         }
 
+        // Button 4's hold leaves the button test and means nothing anywhere else.
+        if self.menu.top() != Some(MenuId::ButtonTest) {
+            self.button_4_hold_start = None;
+        }
+
+        if let Some(started) = self.button_4_hold_start {
+            // The same 1.5 s as the panel's other deliberate holds.
+            let held = now.saturating_duration_since(started).as_millis();
+            if held >= MENU_HOLD_MS - HOLD_EVENT_OFFSET_MS {
+                self.button_4_hold_start = None;
+                defmt::info!("Menu: held to leave the button test");
+                return self.drive_menu(MenuIntent::BackHold).into_iter().next();
+            }
+        }
+
         if let Some(started) = self.button_3_hold_start {
             let held = now.saturating_duration_since(started).as_millis();
             if held >= RUN_ROUTINE_HOLD_MS - HOLD_EVENT_OFFSET_MS {
@@ -1788,6 +1834,10 @@ pub async fn button_controller_task(
     } else {
         defmt::info!("Button interrupts configured successfully");
     }
+
+    // DIAGNOSTIC: the last port A value logged. See the loop.
+    #[cfg(feature = "eyespi-hmi")]
+    let mut last_raw_state: Option<u8> = None;
 
     // Main button event-driven loop
     loop {
@@ -2073,10 +2123,21 @@ pub async fn button_controller_task(
             }
         };
 
+        // DIAGNOSTIC, for bringing up the EyeSPI HMI board: every change in what the expander
+        // reports, at info level. Remove once the board is up.
+        #[cfg(feature = "eyespi-hmi")]
+        if let Some(raw_state) = button_state_opt
+            && last_raw_state != Some(raw_state)
+        {
+            defmt::info!("Buttons: port A reads 0x{:02x}", raw_state);
+            last_raw_state = Some(raw_state);
+        }
+
         // Process button state through recognizer and handler
         if let Some(raw_state) = button_state_opt {
             let button_set = button_set_from_port_a(raw_state);
             let now = Instant::now();
+            handler.set_raw_buttons(button_set);
 
             // Update recognizer and check for events
             // Milliseconds, not an `Instant`: the recognizer is host-testable precisely

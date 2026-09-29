@@ -244,7 +244,7 @@ compile_error!(
 // The EyeSPI HMI board takes over the panel, and the carrier's own panel parts stay on the
 // board untouched -- neither initialised nor parked. Each of these features drives one of
 // them, so combining it with `eyespi-hmi` would talk to hardware this build means to leave
-// alone. `pwm-leds` is in the default set: an `eyespi-hmi` build needs
+// alone. `eyespi-hmi` is in the default set: a build with any of these needs
 // `--no-default-features` and the rest of the set spelled out, as `scripts/build-firmware.sh`
 // does.
 #[cfg(all(feature = "eyespi-hmi", feature = "pwm-leds"))]
@@ -255,14 +255,15 @@ compile_error!(
 #[cfg(all(feature = "eyespi-hmi", feature = "character-display"))]
 compile_error!(
     "`eyespi-hmi` and `character-display` are mutually exclusive: the carrier's LCD \
-     expander is left alone under the HMI board."
+     expander is left alone under the HMI board. Build with --no-default-features."
 );
 // Not a hardware conflict so much as a lost button: `pwm-steam-valve` reads the carrier's
 // on-board button as bit 7 of the carrier's button expander, which this build never reads.
 #[cfg(all(feature = "eyespi-hmi", feature = "pwm-steam-valve"))]
 compile_error!(
     "`eyespi-hmi` and `pwm-steam-valve` are mutually exclusive: the steam valve's on-board \
-     button is on the carrier's button expander, which the HMI board replaces."
+     button is on the carrier's button expander, which the HMI board replaces. Build with \
+     --no-default-features."
 );
 
 /// Whichever scale this build's group actually has, for consumers that care about "the
@@ -2622,8 +2623,8 @@ async fn main_task(
     let button_interrupt = Input::new(button_mux_p.pin_interrupt, Pull::Up);
 
     // The button expander: the carrier's MCP23017 at 0x20 on the internal bus, or the EyeSPI
-    // HMI board's MCP23008 at 0x27 on the Qwiic bus. Either way buttons 1-6 are pins 0-5 of
-    // port A, active low, which is all `button_controller_task` knows about them.
+    // HMI board's MCP23008 at 0x20 on the Qwiic bus. Either way the buttons are pins 0-5 of
+    // port A, active low; `buttons::button_set_from_port_a` knows which order they are in.
     #[cfg(not(feature = "eyespi-hmi"))]
     let mut button_expander = {
         let mcp23017_dev = I2cDevice::new(internal_i2c_bus);
@@ -2642,7 +2643,7 @@ async fn main_task(
     let mut button_expander = {
         let mcp23008_dev = I2cDevice::new(qwiic_i2c_bus);
         let mcp23008_config = Mcp230xxConfig {
-            address: 0x27,
+            address: 0x20,
             sequential_operation: true,
             // Ignored: the MCP23008 has one port and one INT pin.
             mirror_interrupts: false,

@@ -232,26 +232,40 @@ fn layout() -> RgbLayout<LEDS_PER_CHIP> {
 ///
 /// Three scan lines, not four: nothing is wired to OUT3's anode positions, and scanning only
 /// the three that are gives each LED a third of the frame instead of a quarter.
-async fn set_up<I: I2c>(leds: &mut Lp5813Rgb<I, LEDS_PER_CHIP>, sync: SyncMode) -> Result<(), Error<I::Error>> {
-    let channels = leds.layout().channels();
-    let chip = leds.chip_mut();
-    chip.reset().await?;
-    chip.enable().await?;
+async fn set_up<I: I2c>(leds: &mut Lp5813Rgb<I, LEDS_PER_CHIP>, sync: SyncMode, name: &str) -> Result<(), Error<I::Error>> {
+    // DIAGNOSTIC, for bringing up the EyeSPI HMI board: which step a failure happened in.
+    // Remove once the board is up.
+    let mut step = "reset";
+    let result = async {
+        let channels = leds.layout().channels();
+        let chip = leds.chip_mut();
+        chip.reset().await?;
+        step = "enable";
+        chip.enable().await?;
 
-    let mut config = *chip.config();
-    config.boost = BoostVoltage::from_decivolts(BOOST_DECIVOLTS).expect("4.2 V is in range");
-    config.max_current = MAX_CURRENT;
-    config.drive_mode = DriveMode::tcm(&[Out::Out0, Out::Out1, Out::Out2]).expect("distinct scan lines");
-    config.lsd_threshold = LSD_THRESHOLD;
-    config.deghost = DEGHOST;
-    // Every light on the exponential curve: fades read as even steps, and the one breath
-    // that fades to black -- the sleep breath -- is white, which the curve cannot tint.
-    config.exponential = channels;
-    config.sync = sync;
-    chip.configure(config).await?;
+        let mut config = *chip.config();
+        config.boost = BoostVoltage::from_decivolts(BOOST_DECIVOLTS).expect("4.2 V is in range");
+        config.max_current = MAX_CURRENT;
+        config.drive_mode = DriveMode::tcm(&[Out::Out0, Out::Out1, Out::Out2]).expect("distinct scan lines");
+        config.lsd_threshold = LSD_THRESHOLD;
+        config.deghost = DEGHOST;
+        // Every light on the exponential curve: fades read as even steps, and the one breath
+        // that fades to black -- the sleep breath -- is white, which the curve cannot tint.
+        config.exponential = channels;
+        config.sync = sync;
+        step = "configure";
+        chip.configure(config).await?;
 
-    leds.set_balance(BALANCE).await?;
-    leds.enable().await
+        step = "set_balance";
+        leds.set_balance(BALANCE).await?;
+        step = "enable LEDs";
+        leds.enable().await
+    }
+    .await;
+    if result.is_err() {
+        defmt::warn!("HMI LEDs: LP5813 {} failed at {}", name, step);
+    }
+    result
 }
 
 /// Both chips and the broadcast address, and what they are showing.
@@ -267,8 +281,8 @@ impl Panel {
     /// should never be left following a SYNC line nothing is driving.
     async fn set_up(&mut self) -> Result<(), Error<<QwiicI2CDevice as embedded_hal_async::i2c::ErrorType>::Error>> {
         let [a, b] = &mut self.chips;
-        set_up(a, SyncMode::Output).await?;
-        set_up(b, SyncMode::Input).await?;
+        set_up(a, SyncMode::Output, "A").await?;
+        set_up(b, SyncMode::Input, "B").await?;
         self.shown = [None; BUTTONS];
         Ok(())
     }

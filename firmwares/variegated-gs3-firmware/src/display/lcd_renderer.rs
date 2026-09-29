@@ -478,6 +478,19 @@ impl LcdDisplayState {
                     variegated_machine_menu::time_editor_rows(screen.title, &time);
                 return LcdFrame { row1, row2, cursor: Some((1, column)) };
             }
+            // The button test spends its top row on the way out, like a service screen spends
+            // it on levels: the row that opened it already named it. Each button keeps its
+            // column and reads `#` while down -- ASCII, for the reason above, and no inverse
+            // video to highlight with.
+            None if screen.kind == menu::MenuKind::ButtonTest => {
+                let pressed = self.shared_state.menu.buttons.bits();
+                let mut row2 = String::from("  ");
+                for button in 0..6u8 {
+                    row2.push(if pressed & (1 << button) != 0 { '#' } else { char::from(b'1' + button) });
+                    row2.push(' ');
+                }
+                return (format!("{:<16}", "Hold 4 to exit"), format!("{:<16}", row2)).into();
+            }
             // An editor frame whose value never arrived, which the button task does not
             // produce. Blank is the honest rendering of a screen with nothing on it.
             None if screen.kind != menu::MenuKind::List => {

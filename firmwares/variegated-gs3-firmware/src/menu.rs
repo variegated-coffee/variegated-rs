@@ -236,6 +236,12 @@ pub struct MenuSnapshot {
     /// both displays, and the service screen's toggle has to read the same answer on all three
     /// sides. The button task holds the controller's watch receiver; the displays do not.
     pub service_action: Option<variegated_controller_types::ServiceAction>,
+    /// Which panel buttons are down, read raw -- before the recognizer's debounce -- while the
+    /// button test is showing, and empty otherwise.
+    ///
+    /// Here for [`Self::notice`]'s reason too. Empty outside the test so that ordinary button
+    /// use does not republish the menu to both displays on every edge.
+    pub buttons: variegated_buttons::ButtonSet,
 }
 
 /// Something the machine refused to do, for the panel to say so.
@@ -297,6 +303,7 @@ impl MenuSnapshot {
             wifi_pending: false,
             notice: None,
             service_action: None,
+            buttons: variegated_buttons::ButtonSet::EMPTY,
         }
     }
 }

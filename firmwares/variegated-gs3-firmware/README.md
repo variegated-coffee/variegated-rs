@@ -14,8 +14,10 @@ cargo run                                        # flashes via ./probe-runner.sh
 ```
 
 No feature flags are needed for a normal build: the `default` feature set is this machine's
-configuration. `board-cfg.toml` in this directory is the pin and sensor map, wired in by `build.rs`
-through `BOARD_CFG_PATH`.
+configuration. That includes `eyespi-hmi`: the front-panel buttons and their lights come from the
+EyeSPI HMI board (an MCP23008 at 0x20 and two LP5813s, on the Qwiic bus, I2C0). The carrier's own
+button MCP23017, TLC59108 and LCD MCP23017 are left alone. `board-cfg.toml` in this directory is the
+pin and sensor map, wired in by `build.rs` through `BOARD_CFG_PATH`.
 
 `cargo run` uses the crate-local `.cargo/config.toml`, which points the runner at `./probe-runner.sh`.
 That script insists on exactly one Femtoprobe being attached, and refuses to guess if it finds zero or
@@ -32,8 +34,13 @@ Not part of `default`, because whether anything is fitted is a per-machine decis
 | `pwm-steam-valve` | PWM rather than on/off control of the steam valve |
 | `gravity` | A Gravity scale over I2C — **mutually exclusive** with the default `bluetooth-group-1-scale`, enforced by a `compile_error!` |
 
-Without `character-display` and `pwm-leds` the expander and the LED driver are still brought up and
-then explicitly parked, rather than left floating in whatever state they powered up in.
+`character-display`, `pwm-leds` and `pwm-steam-valve` drive the carrier's own panel parts, so the
+default `eyespi-hmi` refuses them with a `compile_error!`. Build them with `--no-default-features`
+and the rest of the default set spelled out, as `scripts/build-firmware.sh` does.
+
+Without `eyespi-hmi`, and without `character-display` and `pwm-leds`, the carrier's expander and LED
+driver are still brought up and then explicitly parked, rather than left floating in whatever state
+they powered up in.
 
 ## Status
 
