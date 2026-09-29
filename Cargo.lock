@@ -5496,6 +5496,7 @@ dependencies = [
  "variegated-hal",
  "variegated-log",
  "variegated-pio-spi-sd-card",
+ "variegated-routine-prerequisites",
  "variegated-timekeeping",
 ]
 
@@ -5908,6 +5909,14 @@ dependencies = [
  "syn 2.0.119",
  "trybuild",
  "variegated-postcard-schema",
+]
+
+[[package]]
+name = "variegated-routine-prerequisites"
+version = "0.1.0"
+dependencies = [
+ "heapless 0.9.3",
+ "variegated-controller-types",
 ]
 
 [[package]]

@@ -1,0 +1,15 @@
+[package]
+name = "variegated-routine-prerequisites"
+version = "0.1.0"
+edition = "2024"
+description = "Whether a machine can currently satisfy a routine's prerequisites"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+# `default-features = false` for the reason `variegated-menu-content` gives: the default set
+# pulls defmt in, and this crate exists so that both the controllers and the menus can ask its
+# question without linking anything that stops a host test.
+variegated-controller-types = { version = "0.1.0", path = "../variegated-controller-types", default-features = false }
+
+[dev-dependencies]
+heapless.workspace = true

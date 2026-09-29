@@ -28,7 +28,7 @@ use variegated_menu_content::tree::{
 use variegated_menu_content::{MenuProfile, OwnedMenuScreen};
 use variegated_controller_types::SingleGroupControllerGroups::SingleGroup;
 use variegated_controller_lib::routine::{Routine, RoutineRepository as RoutineRepositoryTrait};
-use variegated_controller_lib::schedule::ScheduleStore as ScheduleStoreTrait;
+use variegated_controller_lib::schedule::{schedule_at, ScheduleStore as ScheduleStoreTrait};
 
 // `ConfigEditType` was here: a second enumeration of the two editable temperatures, beside the
 // one in the tree. `MenuId::EditBrewTemperature` and `EditSteamTemperature` are the whole of
@@ -609,17 +609,8 @@ where
     async fn resolve_pending_schedule_change(&mut self) {
         let Some((index, change)) = self.pending_schedule_change.take() else { return };
 
-        let stored = {
-            let mut store = self.schedule_store.lock().await;
-            // Against the store rather than a cached row, so a schedule whose days or actions
-            // were changed from the web a moment ago is not silently rewritten back to what
-            // this panel last saw.
-            store
-                .iterate_schedules_with_indices()
-                .await
-                .find(|(stored_index, _)| *stored_index as u32 == index)
-                .map(|(_, item)| item.clone())
-        };
+        // Against the store rather than a cached row -- see `schedule_at`.
+        let stored = schedule_at(&mut *self.schedule_store.lock().await, index).await;
         let Some(stored) = stored else {
             warn!("Menu: schedule {} is gone; the edit is dropped", index);
             return;

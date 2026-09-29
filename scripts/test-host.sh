@@ -128,6 +128,10 @@ run "variegated-machine-menu" -p variegated-machine-menu "$@"
 # wrong row index rewrites the wrong schedule and where a full menu stack reads on the panel
 # as a dead button. Both machines' profiles are exercised by every walk in the suite.
 run "variegated-menu-content" -p variegated-menu-content "$@"
+# Whether a machine can run a routine: the one predicate both controllers and both menus ask.
+# Out of `variegated-controller-lib` so the menus can reach it without that crate's
+# `embassy-time`; its tests came with it.
+run "variegated-routine-prerequisites" -p variegated-routine-prerequisites "$@"
 # The GS3's panel: its geometry, type scale, palette, five states and shot trace.
 #
 # `--features fixtures` is not optional. The two assertions this suite exists for -- that no

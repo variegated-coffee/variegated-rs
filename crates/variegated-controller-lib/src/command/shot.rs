@@ -71,55 +71,9 @@ pub fn delete_shot_log<M: RawMutex>(
     dispatch(sender, ShotLogQuery::Delete { id }, "DeleteShotLog", id);
 }
 
-/// `TagDoseFromScale` -- record a scale's current reading as the dose for the next shot.
-///
-/// `weight` is what *this machine's* group scale reads; the selector is checked against
-/// `group_index` here, because both machines have exactly one group and the check was written
-/// twice.
-///
-/// Why the machine refused something the operator asked it for.
-///
-/// # Why it widened rather than gaining a neighbour
-///
-/// This was `DoseRefusal`, and answered one question: why a dose could not be taken from a
-/// reading. The empty-tank interlock needed the same thing -- a way to *say* it had refused --
-/// and the panel that draws these had already argued the point in `Notice`'s own doc comment:
-/// the decision and the wording are genuinely different concerns, but they are not two
-/// *vocabularies*, and a parallel enum would be one more mapping to keep in step for nothing.
-///
-/// # Why it is still in `shot`
-///
-/// Because moving it would be churn this change does not need, not because this is where it
-/// belongs. If this module is ever split, this type goes with the refusals rather than with the
-/// shot.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(feature = "defmt", derive(defmt::Format))]
-pub enum RefusalReason {
-    /// Nothing is reporting a weight: no scale paired, or one that has stopped answering.
-    NoReading,
-    /// A scale is reporting, and reporting nothing on it.
-    NothingOnScale,
-    /// The supply tank read empty, so a brew, a routine or a tap pull was refused.
-    ///
-    /// **One variant for all three, not one each.** The operator knows which button they just
-    /// pressed; what they do not know is why nothing happened, and that answer is the same
-    /// whichever it was. The debug bus still tells the three apart -- `start_brewing_`,
-    /// `water_tap_` and `run_routine_water_tank_low` -- which is where the distinction is
-    /// actually worth having.
-    TankEmpty,
-}
-
-impl RefusalReason {
-    /// A phrase for a log line. Panels word this themselves; they have a width budget and a
-    /// house style, and neither is this crate's business.
-    pub const fn reason(self) -> &'static str {
-        match self {
-            RefusalReason::NoReading => "no scale reading to take",
-            RefusalReason::NothingOnScale => "the scale reads nothing on it",
-            RefusalReason::TankEmpty => "the supply tank is empty",
-        }
-    }
-}
+// Moved to `variegated-controller-types`, where the panels can name it without this crate.
+// Re-exported so every `command::shot::RefusalReason` keeps resolving.
+pub use variegated_controller_types::RefusalReason;
 
 /// Whether a scale reading can be recorded as a dose, and why not.
 ///
@@ -144,6 +98,12 @@ pub fn dose_refusal(weight: Option<variegated_controller_types::WeightType>) -> 
     }
 }
 
+/// `TagDoseFromScale` -- record a scale's current reading as the dose for the next shot.
+///
+/// `weight` is what *this machine's* group scale reads; the selector is checked against
+/// `group_index` here, because both machines have exactly one group and the check was written
+/// twice.
+///
 /// **Refused rather than guessed when there is nothing to weigh** -- see [`dose_refusal`]. A
 /// dose silently recorded from the wrong place is worse than no dose at all, because nothing
 /// downstream can tell it was wrong.

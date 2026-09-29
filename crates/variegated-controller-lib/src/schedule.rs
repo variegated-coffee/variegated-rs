@@ -314,6 +314,21 @@ pub trait ScheduleStore {
     }
 }
 
+/// The schedule stored at `index`, cloned, or `None` if nothing is stored there.
+///
+/// By **storage** index, which is what `UpdateScheduleItem` names and what a panel's edit
+/// carries: after a removal the indices are sparse, so the *n*th schedule is not index *n*.
+/// Both panels resolve a committed edit through this, against the store rather than a cached
+/// row, so a schedule changed from the web a moment ago is not rewritten back to what the panel
+/// last saw. `None` is a schedule deleted while its screen was open.
+pub async fn schedule_at<S: ScheduleStore>(store: &mut S, index: u32) -> Option<ScheduleItem> {
+    store
+        .iterate_schedules_with_indices()
+        .await
+        .find(|(stored_index, _)| *stored_index as u32 == index)
+        .map(|(_, item)| item.clone())
+}
+
 pub struct InMemoryScheduleStore {
     schedules: BTreeMap<usize, ScheduleItem>,
     next_index: usize,
@@ -880,5 +895,21 @@ mod tests {
             run(store.iterate_schedules_with_indices()).map(|(index, _)| index).collect();
         assert_eq!(indices, vec![0, 1]);
         assert_eq!(run(store.get_schedule_count()), 2);
+    }
+
+    #[test]
+    fn schedule_at_finds_by_storage_index_not_position() {
+        // A removal leaves a hole: index 2 is now the *second* schedule. A panel commits an
+        // edit by storage index, and resolving it by position would rewrite the wrong one.
+        let mut store = InMemoryScheduleStore::new();
+        run(store.add_schedule(item(trigger(6, 0)))).unwrap();
+        run(store.add_schedule(item(trigger(7, 0)))).unwrap();
+        run(store.add_schedule(item(trigger(8, 0)))).unwrap();
+        run(store.remove_schedule(1)).unwrap();
+
+        let found = run(schedule_at(&mut store, 2)).expect("index 2 is still stored");
+        assert_eq!(found.trigger_at.on_hour, 8);
+        // Deleted from the web while its screen was open: nothing to resolve an edit against.
+        assert!(run(schedule_at(&mut store, 1)).is_none());
     }
 }

@@ -192,7 +192,7 @@ const fn intent_for(command: InputCommand) -> Option<MenuIntent> {
     }
 }
 use variegated_controller_lib::routine::{Routine, RoutineRepository as RoutineRepositoryTrait};
-use variegated_controller_lib::schedule::ScheduleStore as ScheduleStoreTrait;
+use variegated_controller_lib::schedule::{schedule_at, ScheduleStore as ScheduleStoreTrait};
 use variegated_controller_types::Configuration;
 use variegated_controller_types::panel::{PanelDataPoints, PanelOrigin};
 // The panel origin's store is reached through the trait, like every other settings store.
@@ -1984,13 +1984,7 @@ pub async fn button_controller_task(
         // cached item, so a schedule whose days or actions were changed from the web a moment
         // ago is not silently rewritten back to what this panel last saw.
         if let Some((index, change)) = handler.take_pending_schedule_change() {
-            let mut store = schedule_store.lock().await;
-            let stored = store
-                .iterate_schedules_with_indices()
-                .await
-                .find(|(stored_index, _)| *stored_index as u32 == index)
-                .map(|(_, item)| item.clone());
-            drop(store);
+            let stored = schedule_at(&mut *schedule_store.lock().await, index).await;
 
             match stored {
                 Some(item) => {
