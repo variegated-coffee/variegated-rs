@@ -362,9 +362,13 @@ not fix the duplication; it froze it in place. **Extracting the shared code is s
 outstanding**, so do not add to it.
 
 **The menu is done, and it is the worked example.** Both panels now drive one tree, one state
-machine and one view model, in `crates/variegated-menu-content` — which is also where its 65
-tests live, because neither firmware crate can host a test binary. What is left in each
-firmware is an input adapter and a renderer. The shape is worth copying:
+machine, one view model and one panel host (`variegated_menu_content::panel::PanelHost`: the
+busy guard, fetch requests, holds, notices, lights, free brew and steam valve), in
+`crates/variegated-menu-content` — which is also where their tests live, because neither
+firmware crate can host a test binary. What is left in each firmware is an input adapter, a
+task that does the async half (store locks, channels, the clock), and a renderer. What one
+machine has and the other does not — holds, notices, button lights, panel settings — is a
+`MenuProfile` field the other leaves off. The shape is worth copying:
 
 - **Per-machine differences are a value, not a cargo feature.** `default-members` holds both
   firmwares, so a bare `cargo build` compiles them in one invocation and resolver 2 unifies
@@ -376,8 +380,8 @@ firmware is an input adapter and a renderer. The shape is worth copying:
   publishes *that*, because its renderer is a separate task.
 - **Timing stays in the firmware, meaning moves to the crate.** A host test binary that links
   `embassy-time` without a driver fails on `_embassy_time_now`, which is why
-  `variegated-buttons` takes milliseconds as a `u64` and why holds are measured in
-  `buttons.rs` and interpreted in the crate.
+  `variegated-buttons` and `PanelHost` take milliseconds as a `u64`. The firmware reads
+  `Instant::now().as_millis()` at the boundary and passes it in.
 
 ### Testing Strategy
 - Because this is an embedded project, testing is primarily done on hardware

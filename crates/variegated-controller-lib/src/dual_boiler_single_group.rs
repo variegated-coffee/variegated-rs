@@ -2563,11 +2563,10 @@ impl<
 
         // Steam blocks the tap but the tap does not block steam, and the asymmetry is
         // deliberate. Steam is a valve the user is holding a jug under; refusing to open it
-        // leaves the panel button doing nothing, and the GS3's steam button carries its own
-        // three-position `steam_valve_state` (gs3-firmware/src/buttons.rs) which is not derived
-        // from `Status` and would silently desync from the machine if a `StartSteaming` were
-        // dropped here. Refusing the tap has neither problem: its button reads `is_dispensing`
-        // back out of `Status` every cycle.
+        // leaves the panel button doing nothing, and the GS3's steam button steps a
+        // three-position cycle (`SteamValveStep`, in variegated-machine-menu) whose next press
+        // would then skip a position until `Status` caught up. Refusing the tap has neither
+        // problem: its button reads `is_dispensing` back out of `Status` and is a plain toggle.
         #[cfg(feature = "pwm-steam-valve")]
         if self.steam_wand.get_steaming_state() {
             log_warn!("Cannot start water tap while steaming");

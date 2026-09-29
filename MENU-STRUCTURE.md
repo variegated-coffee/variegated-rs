@@ -15,8 +15,10 @@ Four things the merge settled, all of which change what is written below:
   was first called unwieldy. Tuning is the web UI's, as §4 always said.
 - **`Free brew` is a row on `Root`**, on both machines. It is not a setting — it starts the
   pump — so it sits beside `Routines` rather than in Settings.
-- **The rows are shared, not gated.** Only `Display` and `Screen X`/`Screen Y` are GS3-only,
-  and both are the TFT's own. Schedules, Bluetooth, Standby, the brew targets and Steam temp
+- **The rows are shared, not gated.** Only `Display`, `Screen X`/`Screen Y` and the service
+  menu's `Button test` are GS3-only: the first two are the TFT's own, the last is its button
+  panel's. Each is a `MenuProfile` value (`panel_settings`, `button_test`), not a cargo
+  feature, and the Silvia's profile has both off. Schedules, Bluetooth, Standby, the brew targets and Steam temp
   are on both, because the commands behind them go through one shared `command/` module and
   the Silvia already runs a scheduler and pairs a Bluetooth scale.
 

@@ -7,7 +7,8 @@
 //! |---|---|---|
 //! | navigation arithmetic | `variegated-menu` | rows, nothing else |
 //! | **routine and value model** | **here** | `Routine`, `RoutineParameter`, `ParameterUnit` |
-//! | content and pixels | each firmware | this machine's menus, this machine's display |
+//! | content and the panel host | `variegated-menu-content` | the tree, what a press means, each machine's `MenuProfile` |
+//! | I/O and pixels | each firmware | this machine's input hardware, stores and display |
 //!
 //! `variegated-menu` deliberately refuses to learn what a row *means*, so a routine list
 //! cannot live there. But the layer above it is not per-machine either: the Silvia and the
@@ -16,9 +17,10 @@
 //! both format a number against a [`ParameterUnit`]. Before this crate the Silvia had the
 //! only implementation of each and the GS3 was about to grow a second.
 //!
-//! What stays in the firmwares is what is genuinely per-machine: the menu taxonomy, the item
-//! tables, the button or encoder mapping, and the drawing. What is here is everything that
-//! was the same question asked twice.
+//! What stays in the firmwares is what is genuinely per-machine: reading the buttons or the
+//! encoder, the async store access, and the drawing. What is here is everything that was the
+//! same question asked twice about a routine or a value -- including the free brew's targets
+//! and the steam valve's cycle, which the panel host drives.
 //!
 //! Nothing in this crate allocates or touches hardware, so all of it is host-testable --
 //! which matters because neither firmware crate can host a test binary at all. Both set

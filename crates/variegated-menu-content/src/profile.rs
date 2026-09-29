@@ -240,9 +240,9 @@ mod tests {
         );
     }
 
-    /// The Silvia's, against `VISIBLE_ROWS = 5` (`silvia-firmware/src/list_menu.rs:137`)
-    /// and `PARAMETER_CHROME { back_row: true, visible_rows: VISIBLE_ROWS, wrap: false }`
-    /// (`silvia-firmware/src/rotary.rs:167`).
+    /// The Silvia's, against the `VISIBLE_ROWS = 5` and
+    /// `PARAMETER_CHROME { back_row: true, visible_rows: VISIBLE_ROWS, wrap: false }` its
+    /// firmware declared before this profile replaced them.
     #[test]
     fn silvia_chrome_matches_the_firmware() {
         let p = MenuProfile::SILVIA;
