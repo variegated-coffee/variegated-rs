@@ -668,6 +668,16 @@ where
                     // Update previous brewing state for next iteration
                     self.previous_brewing_state = current_brewing;
 
+                    // The host re-seeds the free brew from the controller on every edge into
+                    // brewing, including one under a ManualBrew screen the menu already opened
+                    // -- where neither branch above publishes. Without this the screen would
+                    // show the old targets until the knob moved.
+                    if matches!(self.status.state, UIState::ManualBrew)
+                        && *self.host.free_brew() != self.status.free_brew
+                    {
+                        self.send_ui_status().await;
+                    }
+
                     if let Some(action) = self.service_action_receiver.try_changed() {
                         self.host.set_service_action(action);
                     }
