@@ -242,8 +242,9 @@ async fn serve<H: ImprovHandler>(
                          characteristic ({=u16}), likely a CCCD",
                         event.handle(),
                         // trouble 0.7 made the payload a borrow taken under a closure rather
-                        // than a slice handed out; the length is all this line wanted.
-                        event.with_data(|len, _| len),
+                        // than a slice handed out; the length is all this line wanted. The
+                        // closure's first argument is the write *offset*, not the length.
+                        event.with_data(|_offset, data| data.len()),
                         service.rpc_command.handle
                     );
                     let handle = event.handle();
@@ -284,8 +285,12 @@ async fn serve<H: ImprovHandler>(
                 // rather than returning a slice, and the copy and the length check both
                 // have to happen inside it. `written` is the length the client actually
                 // sent, kept for the truncation warning below.
+                //
+                // **The closure's first argument is the offset, not the length.** Reading
+                // it as the length made every write 0 B -- every RPC refused as `TooShort`.
                 let mut packet = [0u8; MAX_COMMAND_LEN];
-                let (len, written) = event.with_data(|written, data| {
+                let (len, written) = event.with_data(|_offset, data| {
+                    let written = data.len();
                     let len = written.min(MAX_COMMAND_LEN);
                     packet[..len].copy_from_slice(&data[..len]);
                     (len, written)
