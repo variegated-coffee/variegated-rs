@@ -55,7 +55,10 @@ const RIGHT_DX: i32 = SPINE_DIVIDER_DX + rhythm::RULE_WIDTH;
 const VISIBLE_STEPS: usize = 4;
 
 /// The exit bar.
-const EXIT_BAR_HEIGHT: i32 = 5;
+///
+/// Four, down from five, when the window lost three pixels of height: the stack would
+/// otherwise have ended on the window's last line, with no margin.
+const EXIT_BAR_HEIGHT: i32 = 4;
 
 /// Mid-gap below the two big figures, which is also mid-gap in the spine beside them.
 /// See [`crate::states::overlay_floor`].

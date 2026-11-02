@@ -50,7 +50,7 @@ where
     let clock_baseline = stack.row(&type_scale::STATE_WORD);
     let answer_baseline = stack.row(&type_scale::ANSWER);
     let brew_baseline = stack.row(&type_scale::PRIMARY_46);
-    let steam_baseline = stack.row(&type_scale::SECONDARY_19);
+    let steam_baseline = stack.row(&type_scale::NUMBER_FLOOR);
 
     top_rule(view, w, w.at(0, clock_baseline).y, target);
     answer(view, w, w.at(0, answer_baseline).y, target)?;
@@ -205,11 +205,15 @@ where
 /// The pressure carries the pen and the temperature drops to muted ink beside it, because
 /// pressure is what a steam boiler is controlled on. On a temperature-controlled one the two
 /// would swap -- see the note on [`IdleView::steam_pressure`].
+///
+/// At the number floor rather than 19 px: when the window lost three more pixels of height,
+/// this was the row that gave them up. It qualifies the answer above it rather than being
+/// one, so it is the one idle can most afford to shrink.
 fn steam<D>(view: &IdleView, w: Window, baseline: i32, target: &mut D) -> Result<(), D::Error>
 where
     D: DrawTarget<Color = Rgb565>,
 {
-    let face = &type_scale::SECONDARY_19;
+    let face = &type_scale::NUMBER_FLOOR;
     let at = Point::new(w.text_left(), baseline);
     let after = draw::run(
         &type_scale::LABEL,

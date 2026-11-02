@@ -294,8 +294,9 @@ mod tests {
     /// state should give them up from, working from heights read off rendered images. Read off
     /// the layout instead, no state had to give up anything -- but three of them now finish
     /// within two pixels of the bottom edge, which is the answer to that document's own open
-    /// question about whether 111 is the floor. It is: one more pixel and idle, routine
-    /// execution and post-routine all break together.
+    /// question about whether 111 is the floor. It was not: 111 still drew past the bezel,
+    /// and getting to 108 meant idle's steam row, post's time and weight and routine's exit
+    /// bar each giving something up.
     ///
     /// `cargo test -p variegated-gs3-panel --features fixtures -- --nocapture` prints the
     /// table. The assertion is only that nothing has run out, because the point of the number

@@ -124,7 +124,7 @@ const DEGHOST: Deghost = Deghost::Enabled { window: ClampWindow::LineChange, vol
 /// a factor of two, though each reel is from a single bin. Tune it downwards from here, or
 /// raise red up to its cap, but never any colour past its cap -- the check below refuses to
 /// build that.
-const BALANCE: Rgb = Rgb::new(68, 90, 48);
+const BALANCE: Rgb = Rgb::new(68, 60, 48);
 
 // Brightness only ever scales the balance down, so capping the balance caps every current
 // this task can set.
@@ -157,10 +157,10 @@ fn dimmed(colour: Rgb) -> Rgb {
 
 /// Asleep: slow, and fully dark between breaths.
 fn sleep_breath(colour: Rgb) -> RgbAnimation {
-    RgbAnimationBuilder::starting_at(Rgb::BLACK)
+    RgbAnimationBuilder::starting_at(dimmed(colour))
         .fade_to(colour, TimeCode::Ms2060)
         .hold(TimeCode::Ms540)
-        .fade_to(Rgb::BLACK, TimeCode::Ms2060)
+        .fade_to(dimmed(colour), TimeCode::Ms2060)
         .hold(TimeCode::Ms1070)
         .build()
         .expect("four segments fit")

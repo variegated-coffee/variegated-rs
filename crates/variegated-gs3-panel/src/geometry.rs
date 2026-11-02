@@ -1,6 +1,6 @@
 //! Where things go: section 2 of the display specification.
 //!
-//! The panel is 428x168 and the bezel behind the badge window leaves 396x111 of it visible.
+//! The panel is 428x168 and the bezel behind the badge window leaves 396x108 of it visible.
 //! Nothing may be drawn outside that window -- the rest is addressable, and permanently
 //! hidden. Every coordinate in `states/` is expressed through [`Window::at`] or one of the
 //! region helpers on [`Window`], so where the window sits is one value, passed in.
@@ -28,7 +28,12 @@ pub const PANEL_SIZE: Size = Size::new(428, 168);
 /// pixels is 1.33 each, and a pitch of 6, 5, 5 is precisely the defect the second remediation
 /// existed to fix -- arrived at by arithmetic rather than by carelessness. Each state gives
 /// them up from one named element chosen for tolerance instead; see the note on each.
-pub const WINDOW_SIZE: Size = Size::new(396, 111);
+///
+/// Three shorter again than the 396x111 that followed, because 111 still drew past the
+/// bezel. Those three did not fit in slack: idle's steam row, post's time and weight and
+/// routine's exit bar each went down to pay for them, and the status strip lost a pixel of
+/// pitch.
+pub const WINDOW_SIZE: Size = Size::new(396, 108);
 
 /// Internal padding, 8 px, and 10 px on the left edge where a rule follows.
 pub const PAD_TOP: i32 = 8;
@@ -71,15 +76,15 @@ pub const MARK_COUNT: usize = 5;
 
 /// The strip spreads over the window rather than sitting at a fixed gap.
 ///
-/// Five 18 px marks and four 23 px steps fill the 111 px window exactly, one pixel down from
+/// Five 18 px marks and four 22 px steps fill the 108 px window exactly, two pixels down from
 /// its top edge. That is what gives the marks the most separation the panel can offer, which
 /// is the other half of making them identifiable -- and it is why this is derived from the
 /// window rather than fixed: the strip stretches to whatever height the aperture turns out to
 /// have, which is the one element that should absorb a resize without being asked.
-pub const MARK_PITCH: i32 = 23;
+pub const MARK_PITCH: i32 = 22;
 
 /// Where the strip starts, from the window top.
-pub const STRIP_TOP_DY: i32 = 1;
+pub const STRIP_TOP_DY: i32 = 2;
 
 /// The height of the vertical strip: five marks and four steps.
 pub const STRIP_HEIGHT: i32 = MARK_PITCH * (MARK_COUNT as i32 - 1) + MARK_SIZE as i32;
@@ -103,7 +108,7 @@ impl Default for Window {
 impl Window {
     /// What a machine shows until somebody trims it: centred on the panel.
     ///
-    /// 16 px left and right of a 396 px window; 168 − 111 is odd, so 28 above and 29 below.
+    /// 16 px left and right of a 396 px window, and 30 above and below a 108 px one.
     ///
     /// **This changed with the window, and a stored trim did not.** The firmware shipped
     /// `(25, 34)` for a 390x115 window, which was 6 px and 8 px in from that window's own
@@ -121,7 +126,7 @@ impl Window {
 
     /// The furthest the window can travel and still fit the panel.
     ///
-    /// 38 px across and 53 down, which is the panel minus the window. A trim is a trim, not a
+    /// 32 px across and 60 down, which is the panel minus the window. A trim is a trim, not a
     /// crop: past this the design would start leaving the addressable area entirely, and the
     /// drawing has nowhere to go.
     pub const MAX_ORIGIN: Point = Point::new(
@@ -440,7 +445,7 @@ mod tests {
         }
     }
 
-    /// Five 18 px marks and four 24 px steps fill the window exactly, flush to its right
+    /// Five 18 px marks and four 22 px steps fill the window exactly, flush to its right
     /// edge. If that stops being true the strip has either lost its separation or grown out
     /// of the aperture, and both are what the redraw was for.
     #[test]

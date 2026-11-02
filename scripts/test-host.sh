@@ -135,7 +135,7 @@ run "variegated-routine-prerequisites" -p variegated-routine-prerequisites "$@"
 # The GS3's panel: its geometry, type scale, palette, five states and shot trace.
 #
 # `--features fixtures` is not optional. The two assertions this suite exists for -- that no
-# two runs of text overlap, and that nothing is drawn outside the 390x115 the bezel leaves
+# two runs of text overlap, and that nothing is drawn outside the 396x108 the bezel leaves
 # visible -- are checked against every state and every variant, and the fixtures *are* that
 # list. Without them the suite still passes, having checked nothing.
 run "variegated-gs3-panel" -p variegated-gs3-panel --features fixtures "$@"

@@ -41,7 +41,7 @@ const TOP: i32 = rhythm::MARGIN;
 pub(crate) const OVERLAY_FLOOR: i32 = TOP
     + type_scale::STATE_WORD.height()
     + rhythm::PITCH
-    + type_scale::PRIMARY_30.height()
+    + type_scale::PRIMARY_27.height()
     + rhythm::PITCH / 2;
 
 /// A ratio below this is not a ratio.
@@ -73,12 +73,17 @@ struct Rows {
 }
 
 /// The left column's rows.
+///
+/// Time and weight are each a rung below where they were before the window lost its last
+/// three pixels. The footer is anchored to the foot, so that height came out of the gap above
+/// it; moving both figures down rather than only the time keeps them different sizes, which
+/// is what keeps the time reading first.
 fn rows(weighed: bool) -> Rows {
     let mut stack = Stack::new(TOP);
     let outcome = stack.row(&type_scale::STATE_WORD);
-    let time = stack.row(&type_scale::PRIMARY_30);
+    let time = stack.row(&type_scale::PRIMARY_27);
     let weight = stack.row(if weighed {
-        &type_scale::PRIMARY_27
+        &type_scale::SECONDARY_19
     } else {
         &type_scale::LABEL
     });
@@ -162,7 +167,7 @@ where
     let baseline = w.at(0, time);
     let baseline = Point::new(w.text_left(), baseline.y);
     let after = draw::run(
-        &type_scale::PRIMARY_30,
+        &type_scale::PRIMARY_27,
         format_args!("{:.1}", view.shot_seconds),
         baseline,
         VerticalPosition::Baseline,
@@ -188,7 +193,7 @@ where
 
     let baseline = Point::new(w.text_left(), w.at(0, rows.weight).y);
     let after = draw::run(
-        &type_scale::PRIMARY_27,
+        &type_scale::SECONDARY_19,
         format_args!("{weight_out:.1}"),
         baseline,
         VerticalPosition::Baseline,

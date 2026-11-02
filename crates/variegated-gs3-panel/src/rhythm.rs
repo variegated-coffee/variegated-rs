@@ -69,7 +69,7 @@ pub const RULE_GAP: i32 = 6;
 
 /// The clear space between content and the aperture's edge, top and bottom.
 ///
-/// One pixel, and it is not decoration: at 396x111 the three tightest states compose to
+/// One pixel, and it is not decoration: at 396x108 the three tightest states compose to
 /// within two pixels of the window, so this is the difference between a row of digits ending
 /// on the last visible line and ending one line inside it. Every state starts its stack here
 /// rather than at a `TOP` of its own -- five copies of a margin is five chances for one of
@@ -221,21 +221,22 @@ mod tests {
     /// Idle's four rows fit the window with the pitch it asks for, which is what makes 6 px
     /// affordable rather than merely desirable.
     ///
-    /// 12 for the clock, 25 for the answer, 34 for the brew temperature and 19 for steam is
-    /// 90 px of painted content, so three gaps have 21 to spend and take 18. This is the
+    /// 12 for the clock, 25 for the answer, 34 for the brew temperature and 16 for steam is
+    /// 87 px of painted content, so three gaps have 21 to spend and take 18. This is the
     /// arithmetic that decided the pitch, kept where a change to any face in the ladder will
     /// run into it.
     ///
     /// The margin is what the third remediation spent: the window lost four pixels of height
     /// and idle needed to give up nothing, because bringing the brew row inline had already
-    /// paid for them.
+    /// paid for them. The three it lost after that had no margin left to come from, and the
+    /// steam row went from 19 px to the number floor to pay for them.
     #[test]
     fn the_tallest_state_still_fits() {
         let mut stack = Stack::new(0);
         stack.row(&type_scale::STATE_WORD);
         stack.row(&type_scale::ANSWER);
         stack.row(&type_scale::PRIMARY_46);
-        stack.row(&type_scale::SECONDARY_19);
+        stack.row(&type_scale::NUMBER_FLOOR);
         assert!(
             stack.bottom() <= crate::geometry::WINDOW_SIZE.height as i32,
             "idle composes to {} px in a {} px window",

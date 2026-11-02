@@ -4,7 +4,7 @@
 //! `variegated-gs3-panel`, which is generic over an `Rgb565` draw target and knows nothing
 //! about `Status`. They are there rather than here because this crate's only target sets
 //! `test = false` and depends on `embassy-rp`, so nothing in it can be compiled on a host --
-//! and a 396x111 pixel specification whose only verification is "flash it and look" is one
+//! and a 396x108 pixel specification whose only verification is "flash it and look" is one
 //! nobody checks. That crate's `cargo test` asserts that no two runs of text overlap and that
 //! nothing leaves the visible window, on every state and every variant; its
 //! `--example render_png` puts them all on disk to hold against the figures.
