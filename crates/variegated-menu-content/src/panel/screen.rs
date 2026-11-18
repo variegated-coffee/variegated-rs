@@ -72,6 +72,8 @@ pub enum ScreenAction {
     StopBrew,
     /// Cancel the running routine.
     CancelRoutine,
+    /// Take the running routine's brew over as a free brew, at the duty the pump is at.
+    TakeOverRoutine,
     /// Nothing on this screen.
     Nothing,
 }
@@ -99,6 +101,10 @@ pub fn screen_action(screen: DisplayMode, command: InputCommand) -> ScreenAction
         // The only way to cancel from the vocabulary: a panel's function buttons do not reach
         // the routine screen.
         (DisplayMode::RoutineExecution, InputCommand::Return) => ScreenAction::CancelRoutine,
+        // Select takes a routine over: the brew carries on, on the brewing screen, at the duty
+        // the pump is at. The way out of a routine that has gone wrong mid-shot without losing
+        // the shot.
+        (DisplayMode::RoutineExecution, InputCommand::Activate) => ScreenAction::TakeOverRoutine,
         _ => ScreenAction::Nothing,
     }
 }

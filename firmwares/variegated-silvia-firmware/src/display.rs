@@ -915,7 +915,9 @@ impl DisplayController {
                     }
                 }
 
-                // Cancel button at bottom - always selected
+                // The press's action at bottom - always selected. It takes the routine over
+                // as a manual brew rather than cancelling it; see `rotary.rs`. Six letters,
+                // like the "Cancel" it replaced, so it fits the same box.
                 Rectangle::new(Point::new(128-50, 52), Size::new(50, 12))
                     .into_styled(PrimitiveStyleBuilder::new()
                         .fill_color(BinaryColor::On)
@@ -925,7 +927,7 @@ impl DisplayController {
 
                 self.text_style_medium_small.set_text_color(Some(BinaryColor::Off));
                 Text::with_text_style(
-                    "Cancel",
+                    "Manual",
                     Point::new(128-25, 63),
                     self.text_style_medium_small,
                     TextStyleBuilder::new()

@@ -9,7 +9,8 @@ use alloc::vec::Vec;
 use variegated_buttons::{ButtonEvent, ButtonSet, HOLD_EVENT_OFFSET_MS};
 use variegated_controller_types::panel::{PanelDataPoints, PanelOrigin};
 use variegated_controller_types::{
-    CommsStatus, GroupBrewControlMode, GroupStatus, ImprovState, InputCommand, MachineCommand,
+    CommsStatus, DutyCycle, GroupBrewControlMode, GroupStatus, HexadecimalDutyCycle, ImprovState,
+    InputCommand, MachineCommand, PumpOutput,
     MachineMode, RefusalReason, RoutineExecutionStatus, RoutineIndex, ScaleSelector, Status,
     WaterTapStatus,
 };
@@ -354,6 +355,28 @@ fn return_stops_a_brew_and_cancels_a_routine() {
     host.update_status(&running_a_routine(), 0);
     let commands = host.handle_input_command(InputCommand::Return, 0);
     assert!(matches!(commands.as_slice(), [MachineCommand::CancelRoutine]));
+}
+
+/// Select on the routine screen takes the brew over, and the free brew opens at the duty the
+/// pump was given -- off the 5% grid, not snapped to it.
+#[test]
+fn select_takes_a_routine_over_at_the_pumps_duty() {
+    let mut host = gs3();
+    let mut status = running_a_routine();
+    let _ = status.group_statuses.insert(
+        0,
+        GroupStatus {
+            is_brewing: true,
+            pump_output: PumpOutput::FixedDutyCycle(HexadecimalDutyCycle::from(DutyCycle::new(37))),
+            ..GroupStatus::default()
+        },
+    );
+    host.update_status(&status, 0);
+
+    let commands = host.handle_input_command(InputCommand::Activate, 0);
+    assert!(matches!(commands.as_slice(), [MachineCommand::TakeOverRoutine]));
+    assert_eq!(host.free_brew().mode(), GroupBrewControlMode::FixedDutyCycle);
+    assert_eq!(host.free_brew().value(), 37.0);
 }
 
 #[test]

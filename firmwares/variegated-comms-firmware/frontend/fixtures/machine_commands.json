@@ -661,5 +661,6 @@
   },
   {
     "SetServiceAction": "OpenTeaSolenoid"
-  }
+  },
+  "TakeOverRoutine"
 ]

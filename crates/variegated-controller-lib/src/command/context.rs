@@ -370,6 +370,27 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
         self.arm_settle();
     }
 
+    /// The shared half of `TakeOverRoutine`: put the group on fixed duty at what the pump is
+    /// doing now, and make the running shot a manual one.
+    ///
+    /// Called by each controller after it has dropped the routine and restored the
+    /// configuration it saved -- the restore is what differs between the two, and it has to
+    /// come first, or it would overwrite the target set here.
+    ///
+    /// **The routine's shot log is kept open and handed over, not closed.** Marking it manual
+    /// is what lets the brew stop close it through [`Self::finish_manual_shot_log`], which
+    /// closes whatever log is open; with the flag left false, stopping would close nothing and
+    /// the shot would stay open until the next one started.
+    async fn hand_routine_brew_to_manual(&mut self) {
+        let commanded = self.seeding_duty_cycle();
+        let outcome =
+            super::targets::take_over_group_brew(self.configuration_mut(), Self::GROUP_INDEX, commanded);
+        self.apply_target_outcome(outcome).await;
+
+        let (_, _, manual_active) = self.shot_logging();
+        *manual_active = true;
+    }
+
     /// Start the clock on the settle read.
     fn arm_settle(&mut self) {
         *self.pending_settle() =
@@ -977,7 +998,9 @@ pub trait MachineCommandContext<'a>: 'a + crate::command::pump::PumpLoopContext 
             // Handled by the controllers before this is reached; see the note on this method.
             // Reaching here means a routine's `finally` block asked to start or stop a
             // routine, which it must not be able to do.
-            MachineCommand::RunRoutine(_, _) | MachineCommand::CancelRoutine => {
+            MachineCommand::RunRoutine(_, _)
+            | MachineCommand::CancelRoutine
+            | MachineCommand::TakeOverRoutine => {
                 log_warn!(
                     "Ignoring routine lifecycle command in finally block: {}",
                     command.label()

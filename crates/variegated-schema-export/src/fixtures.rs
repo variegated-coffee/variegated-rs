@@ -555,6 +555,7 @@ fn machine_commands() -> Vec<MachineCommand> {
             SetAllowContinueOnEmptyTank(_) => {}
             SetTankConfiguration(..) => {}
             SetServiceAction(_) => {}
+            TakeOverRoutine => {}
         }
     }
 
@@ -805,6 +806,7 @@ fn machine_commands() -> Vec<MachineCommand> {
         // The last variant rather than the first, so a decoder that reads the `Option` tag and
         // assumes discriminant zero fails here instead of round-tripping by luck.
         SetServiceAction(Some(variegated_controller_types::ServiceAction::OpenTeaSolenoid)),
+        TakeOverRoutine,
     ]
 }
 

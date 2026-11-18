@@ -514,8 +514,20 @@ impl PanelHost {
             ScreenAction::AdvanceFreeBrewMode => vec![self.advance_free_brew_mode()],
             ScreenAction::StopBrew => vec![MachineCommand::StopBrewing(group())],
             ScreenAction::CancelRoutine => vec![MachineCommand::CancelRoutine],
+            ScreenAction::TakeOverRoutine => vec![self.take_over_routine()],
             ScreenAction::Nothing => vec![],
         }
+    }
+
+    /// Take the running routine's brew over as a free brew, and the command that does it.
+    ///
+    /// The free brew is seeded here, because [`Self::update_status`] seeds it only on the edge
+    /// into brewing and a takeover has none -- the group was brewing throughout. It opens at the
+    /// duty the pump was last given, off the 5% grid; see `FreeBrewState::for_takeover`. The
+    /// screen itself follows the next status, once the controller has dropped the routine.
+    pub fn take_over_routine(&mut self) -> MachineCommand {
+        self.free_brew = FreeBrewState::for_takeover(&self.free_brew_measurements);
+        MachineCommand::TakeOverRoutine
     }
 
     /// Step the free brew's target, and the command that sends it. Carries only the mode's own

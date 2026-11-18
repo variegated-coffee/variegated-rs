@@ -13,7 +13,7 @@
 //! |---|---|---|---|---|---|---|---|
 //! | **Idle** | Routine 0 | Routine 1 | Routine 2 | Routine 3 | Brew | Water | Power |
 //! | **Brewing** | `-` target | `+` target | Select = next mode | Return = stop | stop | -- | -- |
-//! | **Routine running** | `-` | `+` | Select | Return = cancel | -- | -- | -- |
+//! | **Routine running** | `-` | `+` | Select = take over | Return = cancel | -- | -- | -- |
 //! | **Standby / Off** | `-` | `+` | Select | Return | -- | -- | Power |
 //! | **Menu open** | `-` | `+` | Select | Return | -- | -- | -- |
 //!
