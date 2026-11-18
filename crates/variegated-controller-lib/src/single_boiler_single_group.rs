@@ -1022,20 +1022,34 @@ impl<
     }
 
     async fn update_boiler(&mut self, actual_boiler_control_state: BoilerControlState, delta_t: f32) -> Output {
-        let mut boiler_pv = match actual_boiler_control_state.mode {
+        let boiler_pv = match actual_boiler_control_state.mode {
             BoilerControlMode::Temperature => {
                 self.boiler_pid.setpoint = actual_boiler_control_state.values.target_temperature as f32;
                 self.boiler_pid.set_parameters(self.configuration.persistent.pid_parameters.boiler_temperature_params);
 
-                self.boiler.get_temperature().unwrap_or(0.0) as f32
+                self.boiler.get_temperature()
             }
             BoilerControlMode::Pressure => {
                 self.boiler_pid.setpoint = actual_boiler_control_state.values.target_pressure as f32;
                 self.boiler_pid.set_parameters(self.configuration.persistent.pid_parameters.boiler_pressure_params);
 
-                self.boiler.get_pressure().unwrap_or(0.0) as f32
+                self.boiler.get_pressure()
             }
-            _ => 0.0,
+            // Off is not a reading, so it is not what the `else` below is about: it still steps
+            // the PID on a zero and the element is forced off further down, as it always was.
+            BoilerControlMode::Off => Some(0.0),
+        };
+
+        // **No reading, no heat.** This used to be `.unwrap_or(0.0)`, which told the PID the
+        // boiler was at 0 °C (or 0 bar) -- the coldest it could possibly be -- so a sensor that
+        // stopped answering drove the element flat out. Neither the PID nor the moving average
+        // is fed: a made-up sample would wind the integral up, and drag the average down for
+        // the ten samples after the reading came back. Constant text, for the reason given on
+        // the over-temperature interlock below.
+        let Some(mut boiler_pv) = boiler_pv else {
+            log_warn!("Boiler heating disabled: no reading for the controlled quantity");
+            self.boiler.set_heating_element_duty_cycle(DutyCycleType::OFF).await;
+            return Output::Off;
         };
 
         if let Ok(pv) = self.temperature_movavg.try_feed(boiler_pv) {
@@ -1056,9 +1070,13 @@ impl<
                 // the only thing bounding the element was the setpoint itself. One element
                 // serves both roles, so the ceiling comes from the controller state rather
                 // than from a single configured maximum.
+                //
+                // A missing temperature counts as too hot -- see `is_below_maximum`. In
+                // temperature mode the return above has already caught it; this is what holds
+                // the ceiling in pressure mode.
                 let max_temperature = crate::single_boiler_state::max_temperature_for(self.state);
-                let too_hot = self.boiler.get_temperature()
-                    .map_or(false, |current| current as f32 >= max_temperature);
+                let temperature = self.boiler.get_temperature();
+                let too_hot = !command::interlocks::is_below_maximum(temperature, Some(max_temperature));
 
                 // Dry-run protection: disable heating if water level too low
                 let boiler_level = self.boiler.get_water_level();
@@ -1076,7 +1094,11 @@ impl<
                     // of a 10 Hz loop and defeat the bus sink's duplicate suppression. The
                     // temperature and the maximum both reach the host in `Status` and
                     // `Configuration` already.
-                    log_warn!("Boiler heating disabled: temperature at or above configured maximum");
+                    if temperature.is_some() {
+                        log_warn!("Boiler heating disabled: temperature at or above configured maximum");
+                    } else {
+                        log_warn!("Boiler heating disabled: no temperature reading to check against the maximum");
+                    }
                     DutyCycleType::OFF
                 } else if !level_safe {
                     log_warn!("Boiler heating disabled: water level below minimum safe level");

@@ -1016,21 +1016,32 @@ impl<
         }
 
         let control_state = self.configuration.persistent.brew_boiler.control_state;
-        let mut brew_pv = match self.configuration.effective_brew_boiler_control_mode() {
+        let brew_pv = match self.configuration.effective_brew_boiler_control_mode() {
             BoilerControlMode::Temperature => {
                 self.brew_boiler_pid.setpoint = control_state.values.target_temperature as f32;
                 self.brew_boiler_pid.set_parameters(self.configuration.persistent.brew_boiler.temperature_pid_parameters);
-                self.brew_boiler.get_temperature().unwrap_or(0.0) as f32
+                self.brew_boiler.get_temperature()
             }
             BoilerControlMode::Pressure => {
                 self.brew_boiler_pid.setpoint = control_state.values.target_pressure as f32;
                 self.brew_boiler_pid.set_parameters(self.configuration.persistent.brew_boiler.pressure_pid_parameters);
-                self.brew_boiler.get_pressure().unwrap_or(0.0) as f32
+                self.brew_boiler.get_pressure()
             }
             BoilerControlMode::Off => {
                 self.brew_boiler.set_heating_element_duty_cycle(DutyCycleType::OFF).await;
                 return Output::Off;
             }
+        };
+
+        // **No reading, no heat.** This used to be `.unwrap_or(0.0)`, which told the PID the
+        // boiler was at 0 °C (or 0 bar) -- the coldest it could possibly be -- so a sensor that
+        // stopped answering drove the element flat out. Neither the PID nor the moving average
+        // is fed: a made-up sample would wind the integral up, and drag the average down for
+        // the ten samples after the reading came back.
+        let Some(mut brew_pv) = brew_pv else {
+            self.last_brew_boiler_output = 0.0;
+            self.brew_boiler.set_heating_element_duty_cycle(DutyCycleType::OFF).await;
+            return Output::Off;
         };
 
         if let Ok(pv) = self.brew_temperature_movavg.try_feed(brew_pv) {
@@ -1050,34 +1061,29 @@ impl<
             .map(|cfg| (cfg.max_temperature, cfg.max_pressure))
             .unwrap_or((None, None));
 
-        // Safety check: disable heating if temperature exceeds maximum
-        if let Some(max_temp) = configured_max_temperature {
-            if let Some(current_temp) = self.brew_boiler.get_temperature() {
-                if current_temp >= max_temp {
-                    // No interpolated reading: this fires on every iteration of a
-                    // 10 Hz control loop for as long as the interlock holds, and an
-                    // `f32` at full `Display` precision changes with ADC noise on
-                    // essentially every one -- which would defeat the bus sink's
-                    // duplicate suppression entirely. The temperature and the
-                    // configured maximum both reach the host in `Status` and
-                    // `Configuration`; what only this line can say is *which*
-                    // interlock tripped.
-                    //log_warn!("Brew boiler heating disabled: temperature at or above configured maximum");
-                    brew_demand = 0.0;
-                }
-            }
+        // Safety check: disable heating if temperature reaches its maximum, or cannot be read
+        // while a maximum is configured -- see `is_below_maximum`. The check above only covers
+        // the quantity being controlled; this one holds in pressure mode too.
+        if !command::interlocks::is_below_maximum(self.brew_boiler.get_temperature(), configured_max_temperature) {
+            // No interpolated reading: this fires on every iteration of a
+            // 10 Hz control loop for as long as the interlock holds, and an
+            // `f32` at full `Display` precision changes with ADC noise on
+            // essentially every one -- which would defeat the bus sink's
+            // duplicate suppression entirely. The temperature and the
+            // configured maximum both reach the host in `Status` and
+            // `Configuration`; what only this line can say is *which*
+            // interlock tripped.
+            //log_warn!("Brew boiler heating disabled: temperature at or above configured maximum");
+            brew_demand = 0.0;
         }
 
-        // Safety check: disable heating if pressure exceeds maximum
-        if let Some(max_pressure) = configured_max_pressure {
-            if let Some(current_pressure) = self.brew_boiler.get_pressure() {
-                if current_pressure >= max_pressure {
-                    // Constant text, for the reason given on the temperature
-                    // interlock above.
-                    //log_warn!("Brew boiler heating disabled: pressure at or above configured maximum");
-                    brew_demand = 0.0;
-                }
-            }
+        // Safety check: disable heating if pressure reaches its maximum, or cannot be read
+        // while a maximum is configured.
+        if !command::interlocks::is_below_maximum(self.brew_boiler.get_pressure(), configured_max_pressure) {
+            // Constant text, for the reason given on the temperature
+            // interlock above.
+            //log_warn!("Brew boiler heating disabled: pressure at or above configured maximum");
+            brew_demand = 0.0;
         }
 
         // Dry-run protection: disable heating if water level too low
@@ -1105,21 +1111,28 @@ impl<
         }
 
         let control_state = self.configuration.persistent.steam_boiler.control_state;
-        let mut steam_pv = match self.configuration.effective_steam_boiler_control_mode() {
+        let steam_pv = match self.configuration.effective_steam_boiler_control_mode() {
             BoilerControlMode::Temperature => {
                 self.steam_boiler_pid.setpoint = control_state.values.target_temperature as f32;
                 self.steam_boiler_pid.set_parameters(self.configuration.persistent.steam_boiler.temperature_pid_parameters);
-                self.steam_boiler.get_temperature().unwrap_or(0.0) as f32
+                self.steam_boiler.get_temperature()
             }
             BoilerControlMode::Pressure => {
                 self.steam_boiler_pid.setpoint = control_state.values.target_pressure as f32;
                 self.steam_boiler_pid.set_parameters(self.configuration.persistent.steam_boiler.pressure_pid_parameters);
-                self.steam_boiler.get_pressure().unwrap_or(0.0) as f32
+                self.steam_boiler.get_pressure()
             }
             BoilerControlMode::Off => {
                 self.steam_boiler.set_heating_element_duty_cycle(DutyCycleType::OFF).await;
                 return Output::Off;
             }
+        };
+
+        // No reading, no heat -- see the brew boiler.
+        let Some(mut steam_pv) = steam_pv else {
+            self.last_steam_boiler_output = 0.0;
+            self.steam_boiler.set_heating_element_duty_cycle(DutyCycleType::OFF).await;
+            return Output::Off;
         };
 
         if let Ok(pv) = self.steam_temperature_movavg.try_feed(steam_pv) {
@@ -1137,28 +1150,22 @@ impl<
             .map(|cfg| (cfg.max_temperature, cfg.max_pressure))
             .unwrap_or((None, None));
 
-        // Safety check: disable heating if temperature exceeds maximum
-        if let Some(max_temp) = configured_max_temperature {
-            if let Some(current_temp) = self.steam_boiler.get_temperature() {
-                if current_temp >= max_temp {
-                    // Constant text, for the reason given on the brew boiler's
-                    // temperature interlock.
-                    //log_warn!("Steam boiler heating disabled: temperature at or above configured maximum");
-                    steam_demand = 0.0;
-                }
-            }
+        // Safety check: disable heating if temperature reaches its maximum, or cannot be read
+        // while a maximum is configured -- as on the brew boiler.
+        if !command::interlocks::is_below_maximum(self.steam_boiler.get_temperature(), configured_max_temperature) {
+            // Constant text, for the reason given on the brew boiler's
+            // temperature interlock.
+            //log_warn!("Steam boiler heating disabled: temperature at or above configured maximum");
+            steam_demand = 0.0;
         }
 
-        // Safety check: disable heating if pressure exceeds maximum
-        if let Some(max_pressure) = configured_max_pressure {
-            if let Some(current_pressure) = self.steam_boiler.get_pressure() {
-                if current_pressure >= max_pressure {
-                    // Constant text, for the reason given on the brew boiler's
-                    // temperature interlock.
-                    //log_warn!("Steam boiler heating disabled: pressure at or above configured maximum");
-                    steam_demand = 0.0;
-                }
-            }
+        // Safety check: disable heating if pressure reaches its maximum, or cannot be read
+        // while a maximum is configured.
+        if !command::interlocks::is_below_maximum(self.steam_boiler.get_pressure(), configured_max_pressure) {
+            // Constant text, for the reason given on the brew boiler's
+            // temperature interlock.
+            //log_warn!("Steam boiler heating disabled: pressure at or above configured maximum");
+            steam_demand = 0.0;
         }
 
         // Dry-run protection: disable heating if water level too low

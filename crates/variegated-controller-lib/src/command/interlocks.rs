@@ -1,7 +1,8 @@
-//! The two water interlocks, which were identical on both machines and checked by neither.
+//! The two water interlocks, which were identical on both machines and checked by neither, and
+//! the boiler ceiling both machines check.
 //!
-//! Both are pure predicates over configuration and a reading, which is what lets them be
-//! tested here rather than argued about in a comment. The third -- "is the tank empty" --
+//! All three are pure predicates over configuration and a reading, which is what lets them be
+//! tested here rather than argued about in a comment. The fourth -- "is the tank empty" --
 //! needs a `Tank` from `variegated-hal` and so lives in [`super::hardware`].
 
 use variegated_controller_types::{BoilerConfiguration, MachineConfiguration, WaterLevelType};
@@ -25,6 +26,26 @@ pub fn is_boiler_level_safe(
 
     match level {
         Some(level) => level >= minimum,
+        None => false,
+    }
+}
+
+/// Is a boiler reading below its configured maximum, so that the element may heat?
+///
+/// **A `None` reading with a maximum configured is unsafe, for the reason
+/// [`is_boiler_level_safe`] gives.** A configured maximum is a promise that the element stops
+/// before that point, and a boiler that cannot say where it is cannot keep that promise. Both
+/// boiler controllers used to skip the check on a missing reading, so the one moment the ceiling
+/// could not be confirmed was the one moment it was not enforced.
+///
+/// No maximum configured means there is nothing to enforce, whatever the reading.
+pub fn is_below_maximum(reading: Option<f32>, maximum: Option<f32>) -> bool {
+    let Some(maximum) = maximum else {
+        return true;
+    };
+
+    match reading {
+        Some(reading) => reading < maximum,
         None => false,
     }
 }
@@ -90,6 +111,31 @@ mod tests {
     #[test]
     fn a_missing_reading_blocks_heating_when_the_feature_is_on() {
         assert!(!is_boiler_level_safe(None, &boiler_with_minimum(Some(30))));
+    }
+
+    /// With no maximum configured there is no ceiling, so any reading -- or none -- may heat.
+    #[test]
+    fn no_configured_maximum_allows_heating() {
+        assert!(is_below_maximum(None, None));
+        assert!(is_below_maximum(Some(500.0), None));
+    }
+
+    /// The ceiling is exclusive: at the maximum the element is already off.
+    #[test]
+    fn a_reading_is_checked_against_the_maximum() {
+        assert!(is_below_maximum(Some(104.9), Some(105.0)));
+        assert!(!is_below_maximum(Some(105.0), Some(105.0)), "at the maximum is not safe");
+        assert!(!is_below_maximum(Some(140.0), Some(105.0)));
+    }
+
+    /// **A silent sensor blocks heating.**
+    ///
+    /// The property this exists for. Both controllers used to wrap the check in
+    /// `if let Some(current) = ...`, so a sensor that stopped answering switched the ceiling off
+    /// at exactly the moment nothing else could see the boiler either.
+    #[test]
+    fn a_missing_reading_blocks_heating_when_a_maximum_is_configured() {
+        assert!(!is_below_maximum(None, Some(105.0)));
     }
 
     fn machine(prevent: bool, allow_continue: bool) -> MachineConfiguration {

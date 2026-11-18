@@ -30,6 +30,13 @@ pub struct Ads124S08Sensor<'a, M: RawMutex, SpiDevT: SpiDevice, InputPinT: Input
     offset: f32,
     consecutive_failures: u8,
     max_consecutive_failures: u8,
+    /// Failed reads of any kind since the last good one.
+    ///
+    /// Not `consecutive_failures`, which counts only timeouts and is zeroed by every reset
+    /// attempt: that one schedules resets, and a reset says nothing about whether a reading
+    /// has arrived. This one decides when the last published reading is withdrawn -- see
+    /// [`Self::measure`].
+    failed_reads_since_success: u8,
     last_reset_attempt: Option<Instant>,
     reset_count: u32,
     reset_backoff_ms: u32,
@@ -62,6 +69,7 @@ impl<'a, M: RawMutex, SpiDevT: SpiDevice, InputPinT: InputPin + Wait, D: DelayNs
             offset,
             consecutive_failures: 0,
             max_consecutive_failures: 3,
+            failed_reads_since_success: 0,
             last_reset_attempt: None,
             reset_count: 0,
             reset_backoff_ms: 100,
@@ -120,6 +128,7 @@ impl<'a, M: RawMutex, SpiDevT: SpiDevice, InputPinT: InputPin + Wait, D: DelayNs
             Ok(raw_value) => {
                 // Reset failure counter on successful read
                 self.consecutive_failures = 0;
+                self.failed_reads_since_success = 0;
 
                 let val = match self.measurement_type {
                     MeasurementType::SingleEnded(_, _, v) => {
@@ -155,6 +164,25 @@ impl<'a, M: RawMutex, SpiDevT: SpiDevice, InputPinT: InputPin + Wait, D: DelayNs
                 } else {
                     CheckinStatus::Warning(CheckinDetail::Degraded)
                 });
+
+                // **Withdraw the last reading once the chip has stopped producing new ones.**
+                //
+                // A `Watch` keeps its last value forever, so without this a chip that stopped
+                // answering left every reader looking at the reading from just before it died --
+                // a boiler controller would go on heating against a temperature that was no
+                // longer true. Cleared, readers get `None`, which the controllers treat as "do
+                // not heat". The next good read publishes again and heating resumes.
+                //
+                // Not on the first failure: a single missed sample is noise, and it is the
+                // same budget the reset logic below allows before deciding the chip is stuck.
+                self.failed_reads_since_success = self.failed_reads_since_success.saturating_add(1);
+                if self.failed_reads_since_success == self.max_consecutive_failures {
+                    // Constant text, logged once per outage rather than on every failed read.
+                    log_error!("ADS124S08: repeated failed reads; withdrawing the last reading");
+                }
+                if self.failed_reads_since_success >= self.max_consecutive_failures {
+                    self.signal.clear();
+                }
 
                 // Check if this is a read timeout error
                 if matches!(e, ADS124S08Error::ReadTimeoutError) {
