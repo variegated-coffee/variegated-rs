@@ -25,13 +25,6 @@
 set -euo pipefail
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-# The *umbrella* is mounted, not this repo. `firmwares/variegated-comms-firmware` path-
-# depends on the sibling `esphome-device-rs` checkout, and cargo loads every workspace
-# member's manifest before it will run any test -- so a container that can only see
-# `variegated-rs` fails with `failed to read /esphome-device-rs/Cargo.toml` long before it
-# gets to MbedTLS.
-UMBRELLA="$(cd "$REPO/.." && pwd)"
-REPO_NAME="$(basename "$REPO")"
 
 if ! docker info >/dev/null 2>&1; then
     echo "test-mbedtls: docker is not available; these tests cannot run on a macOS host." >&2
@@ -50,9 +43,9 @@ fi
 # a Linux container cannot share one, and pointing both at `target/` makes each invocation
 # rebuild the world. `target-docker/` is in .gitignore alongside it.
 docker run --rm \
-    -v "$UMBRELLA":/umbrella \
-    -w "/umbrella/$REPO_NAME" \
-    -e CARGO_TARGET_DIR="/umbrella/$REPO_NAME/target-docker" \
+    -v "$REPO":/repo \
+    -w /repo \
+    -e CARGO_TARGET_DIR=/repo/target-docker \
     rust:1-bookworm \
     bash -c '
         set -euo pipefail

@@ -355,7 +355,8 @@ toml = "0.8.19"
 # **This is why `esp-radio` is patched below, and 0.8 made that patch bigger.** 0.7 required
 # bt-hci ^0.9 and the fork was a version string; 0.8 requires ^0.10, which moved the
 # `Transport` trait into `bt-hci-transport` and changed the signature esp-radio implements.
-# The fork now carries one patched function. See the patch section and `../esp-radio-fork/FORK.md`.
+# The fork now carries one patched function. See the patch section and `FORK.md` in
+# https://github.com/variegated-coffee/esp-radio.
 #
 # The old note about two embassy-sync versions coexisting no longer applies: 0.6.0 wanted
 # ^0.7 against esp-hal's ^0.8, and 0.7.0 wants ^0.8, so the lockfile now has one.
@@ -484,9 +485,10 @@ overflow-checks  = false
 # module has evidently never been run. `sd.rs` is shared with the native SDMMC path
 # that embassy's STM32 users exercise, and is not implicated.
 #
-# The fork carries that fix plus regression tests for the word layout. It is a path
-# dependency on a sibling checkout in the umbrella directory -- as `esphome-device-rs`
-# still is for the comms firmware -- so the two move together without a push.
+# The fork carries that fix plus regression tests for the word layout. It is the
+# `spi-mode-fixes` branch of `variegated-coffee/sdio`, pinned by commit so that a clean
+# checkout of this repository builds on its own: a change to the fork lands here as a
+# push there and a new `rev` below.
 #
 # Known-unfixed there: SPI mode returns from `Card::acquire` before CMD9, so the CSD is
 # never read and `BlockDevice::size()` reports 0. Harmless here -- exfat-slim never
@@ -520,19 +522,19 @@ overflow-checks  = false
 # `SD_LOG_PROGRESS.md` at the umbrella root (not in this repo) -- worth re-checking that
 # open question against this version.
 [patch.crates-io]
-sdio = { path = "../sdio" }
-exfat-slim = { path = "../exfat-slim" }
-# esp-radio 0.18.0 as published, with its `bt-hci` dependency moved from 0.8 to 0.9 and
-# nothing else changed. `trouble-host` 0.7 -- the first release with LE Legacy pairing, which
-# the Ulanzi dial requires -- needs bt-hci ^0.9, and no released esp-radio asks for it.
+sdio = { git = "https://github.com/variegated-coffee/sdio", rev = "9a84372d06091a8efdd0b6766241f8fc4f73fdb5" }
+# The `variegated-pin` branch of `variegated-coffee/exfat-slim`; see above.
+exfat-slim = { git = "https://github.com/variegated-coffee/exfat-slim", rev = "c03df6130c9a246840319f5bb46a5e74dfc639ee" }
+# esp-radio 0.18.0 as published, with its `bt-hci` dependency moved from 0.8 to 0.10 and one
+# function patched to match. `trouble-host` 0.8 needs bt-hci ^0.10, and no released esp-radio
+# asks for it.
 #
 # The alternative was pinning esp-radio to the esp-hal `main` branch, which would drag
 # esp-hal itself plus esp-alloc, esp-config, esp-sync, esp-phy and esp-rom-sys onto one
-# unreleased revision. This way esp-hal stays on released 1.1.2 and exactly one crate is
-# forked, from a tag, by one version string.
+# unreleased revision -- and `main` is only on bt-hci 0.9, so it would not even solve this.
+# This way esp-hal stays on a release and exactly one crate is forked.
 #
-# It works because only `src/ble/controller/mod.rs` names bt-hci there, and every item it
-# imports lives in bt-hci's `lib.rs` and `transport.rs`, which are byte-identical between
-# 0.8.1 and 0.9.0. See `../esp-radio-fork/FORK.md`, and delete both when an esp-radio release
-# asks for bt-hci 0.9 or later.
-esp-radio = { path = "../esp-radio-fork" }
+# `FORK.md` in https://github.com/variegated-coffee/esp-radio says what the patched function
+# does and how to carry it across an esp-radio bump. Delete this entry, and that repository,
+# when an esp-radio release asks for bt-hci 0.10 or later.
+esp-radio = { git = "https://github.com/variegated-coffee/esp-radio", rev = "63fc2471c8f74186c10f79bc4e252cc113a37ea1" }

@@ -197,7 +197,7 @@ const SCAN_START_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 /// The whole design rests on one `LE Create Connection` covering *every* device that wants
 /// connecting, so the accept list is the thing that caps how many peripherals can be waited
 /// for at once. The ESP32-C6 controller advertises `whitelist_size: 12`
-/// (`esp-radio-fork/src/ble/os_adapter_esp32c6.rs`), and each device costs **two** entries
+/// (esp-radio's `src/ble/os_adapter_esp32c6.rs`), and each device costs **two** entries
 /// because its address is offered under both kinds -- so this supports six devices, against
 /// a firmware limit of four (`MAX_BLUETOOTH_PERIPHERALS`) and a device table of eight.
 ///

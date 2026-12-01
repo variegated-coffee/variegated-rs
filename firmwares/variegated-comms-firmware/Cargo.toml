@@ -318,7 +318,7 @@ log.workspace = true
 # Keep this in step with what `entity_builder.rs` actually pushes. The failure mode of getting
 # it wrong is not a build error: an entity type that is built but not enabled here fails to
 # compile, but one that is enabled and never built merely costs the size of its variant.
-esphome-device = { path = "../../../esphome-device-rs", default-features = false, features = [
+esphome-device = { git = "https://github.com/variegated-coffee/esphome-device-rs", rev = "939d2968f9e33d168fe205c7ed2e4f1e8fa30926", default-features = false, features = [
   "embassy_net",
   "defmt",
   "sensor",

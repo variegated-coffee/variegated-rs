@@ -2135,6 +2135,7 @@ dependencies = [
 [[package]]
 name = "esp-radio"
 version = "0.18.0"
+source = "git+https://github.com/variegated-coffee/esp-radio?rev=63fc2471c8f74186c10f79bc4e252cc113a37ea1#63fc2471c8f74186c10f79bc4e252cc113a37ea1"
 dependencies = [
  "allocator-api2",
  "bt-hci",
@@ -2408,6 +2409,7 @@ dependencies = [
 [[package]]
 name = "esphome-device"
 version = "0.1.0"
+source = "git+https://github.com/variegated-coffee/esphome-device-rs?rev=939d2968f9e33d168fe205c7ed2e4f1e8fa30926#939d2968f9e33d168fe205c7ed2e4f1e8fa30926"
 dependencies = [
  "anyhow",
  "defmt 1.1.1",
@@ -2422,6 +2424,7 @@ dependencies = [
 [[package]]
 name = "exfat-slim"
 version = "0.6.0"
+source = "git+https://github.com/variegated-coffee/exfat-slim?rev=c03df6130c9a246840319f5bb46a5e74dfc639ee#c03df6130c9a246840319f5bb46a5e74dfc639ee"
 dependencies = [
  "aligned",
  "bisync",
@@ -4401,6 +4404,7 @@ checksum = "94143f37725109f92c262ed2cf5e59bce7498c01bcc1502d7b9afe439a4e9f49"
 [[package]]
 name = "sdio"
 version = "0.5.0"
+source = "git+https://github.com/variegated-coffee/sdio?rev=9a84372d06091a8efdd0b6766241f8fc4f73fdb5#9a84372d06091a8efdd0b6766241f8fc4f73fdb5"
 dependencies = [
  "aligned",
  "block-device-driver",
