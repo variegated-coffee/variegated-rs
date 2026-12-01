@@ -19,8 +19,8 @@
 //!
 //! Pin 6 is the MP paddle switch and is **masked out** -- nothing reads it, and an engaged
 //! paddle used to land in every `ButtonSet` and silently turn every press into a two-button set.
-//! Pin 7 is the carrier's on-board button, read only under `pwm-steam-valve`, where it cycles the
-//! steam valve. See `ACTIVE_BUTTON_MASK`.
+//! Pin 7 is the carrier's on-board button, read only under `pwm-steam-valve` without
+//! `eyespi-hmi`, where it cycles the steam valve. See `ACTIVE_BUTTON_MASK`.
 //!
 //! # Time
 //!
@@ -75,11 +75,12 @@ const PORT_A_PINS: u8 = 8;
 /// Pin 6 is the MP paddle switch and pin 7 is the on-board button. Both were landing in every
 /// `ButtonSet`, because this masked with `0xFF` while its own comment said six buttons -- and
 /// with chords meaning something, `{paddle, 5}` would be one bit away from a real one.
-#[cfg(not(feature = "pwm-steam-valve"))]
+#[cfg(not(all(feature = "pwm-steam-valve", not(feature = "eyespi-hmi"))))]
 const ACTIVE_BUTTON_MASK: u8 = 0b0011_1111;
 /// Bit 7 is the on-board button, which cycles the steam valve in this configuration and only in
-/// this one.
-#[cfg(feature = "pwm-steam-valve")]
+/// this one. Under `eyespi-hmi` the carrier's expander is not read, so a PWM valve there has no
+/// button; see `menu::PANEL`.
+#[cfg(all(feature = "pwm-steam-valve", not(feature = "eyespi-hmi")))]
 const ACTIVE_BUTTON_MASK: u8 = 0b1011_1111;
 
 /// Read a sample from Port A, dropping the pins this build does not act on.

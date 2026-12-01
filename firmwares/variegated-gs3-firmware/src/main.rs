@@ -261,14 +261,10 @@ compile_error!(
     "`eyespi-hmi` and `character-display` are mutually exclusive: the carrier's LCD \
      expander is left alone under the HMI board. Build with --no-default-features."
 );
-// Not a hardware conflict so much as a lost button: `pwm-steam-valve` reads the carrier's
-// on-board button as bit 7 of the carrier's button expander, which this build never reads.
-#[cfg(all(feature = "eyespi-hmi", feature = "pwm-steam-valve"))]
-compile_error!(
-    "`eyespi-hmi` and `pwm-steam-valve` are mutually exclusive: the steam valve's on-board \
-     button is on the carrier's button expander, which the HMI board replaces. Build with \
-     --no-default-features."
-);
+// `pwm-steam-valve` is deliberately not refused here. The valve is on its own pin and is
+// driven by `SetSteamValveOpenness` whatever the panel. Only the carrier's on-board button,
+// which cycles it, is on the carrier's button expander, and so under the HMI board that one
+// button is simply not read -- see `menu::PANEL` and `buttons::ACTIVE_BUTTON_MASK`.
 
 /// Whichever scale this build's group actually has, for consumers that care about "the
 /// group scale" rather than about a particular make of one -- the display's connection

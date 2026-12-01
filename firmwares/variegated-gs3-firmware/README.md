@@ -31,12 +31,13 @@ Not part of `default`, because whether anything is fitted is a per-machine decis
 |---|---|
 | `character-display` | The 2x16 HD44780 LCD on the LCD MCP23017 (I2C 0x21) |
 | `pwm-leds` | The breathing front-panel LEDs on the TLC59108 (I2C 0x40) |
-| `pwm-steam-valve` | PWM rather than on/off control of the steam valve |
+| `pwm-steam-valve` | PWM rather than on/off control of the steam valve. Without `eyespi-hmi`, the carrier's on-board button cycles it; under `eyespi-hmi` that button is not read, and the valve is driven by commands alone |
 | `gravity` | A Gravity scale over I2C — **mutually exclusive** with the default `bluetooth-group-1-scale`, enforced by a `compile_error!` |
 
-`character-display`, `pwm-leds` and `pwm-steam-valve` drive the carrier's own panel parts, so the
-default `eyespi-hmi` refuses them with a `compile_error!`. Build them with `--no-default-features`
-and the rest of the default set spelled out, as `scripts/build-firmware.sh` does.
+`character-display` and `pwm-leds` drive the carrier's own panel parts, so the default
+`eyespi-hmi` refuses them with a `compile_error!`. Build them with `--no-default-features` and the
+rest of the default set spelled out, as `scripts/build-firmware.sh` does. `pwm-steam-valve` needs
+none of that: `--features pwm-steam-valve` adds it to the default set.
 
 Without `eyespi-hmi`, and without `character-display` and `pwm-leds`, the carrier's expander and LED
 driver are still brought up and then explicitly parked, rather than left floating in whatever state

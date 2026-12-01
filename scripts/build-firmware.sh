@@ -58,9 +58,12 @@ run() {
 # plain builds need no `--features` at all. The GS3's includes `eyespi-hmi`, so this is the
 # build that compiles `hmi_leds.rs` and every `eyespi-hmi` arm in `buttons.rs` and `main.rs`.
 run gs3 -p variegated-gs3-firmware
+# A PWM steam valve under the HMI board: the valve without its on-board button, which is on
+# the carrier's expander and so not read here. The line below builds it with the button.
+run gs3_hmi_pwm_steam_valve -p variegated-gs3-firmware --features=pwm-steam-valve
 # The GS3's default set minus `eyespi-hmi`: the carrier's own panel, which every GS3 line
-# below that drives a part of it starts from. `eyespi-hmi` refuses `pwm-leds`,
-# `character-display` and `pwm-steam-valve`, so those builds need `--no-default-features`.
+# below that drives a part of it starts from. `eyespi-hmi` refuses `pwm-leds` and
+# `character-display`, so those builds need `--no-default-features`.
 GS3_CARRIER=rp235xb,tft-display,gear-pump,belka,bluetooth-group-1-scale,sd-card-storage
 run gs3_pwm_steam_valve -p variegated-gs3-firmware --no-default-features \
     --features=$GS3_CARRIER,pwm-leds,pwm-steam-valve

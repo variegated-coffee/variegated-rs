@@ -66,9 +66,13 @@ const _: () = {
 /// The GS3's profile, with the two fields that depend on what this build has fitted: the
 /// EyeSPI HMI board's button lights, and the carrier's on-board button driving a PWM steam
 /// valve. The features are this firmware's, so reading them here unifies nothing.
+///
+/// The on-board button is bit 7 of the carrier's button expander, which an `eyespi-hmi` build
+/// never reads. So a PWM valve under the HMI board has no button, and is driven by commands
+/// alone; the valve itself does not depend on the panel.
 pub(crate) const PANEL: variegated_menu_content::MenuProfile = variegated_menu_content::MenuProfile {
     button_lights: cfg!(feature = "eyespi-hmi"),
-    steam_valve_button: cfg!(feature = "pwm-steam-valve"),
+    steam_valve_button: cfg!(all(feature = "pwm-steam-valve", not(feature = "eyespi-hmi"))),
     ..variegated_menu_content::MenuProfile::GS3
 };
 

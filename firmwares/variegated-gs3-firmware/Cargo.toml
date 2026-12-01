@@ -142,9 +142,10 @@ pwm-leds = []
 #
 # The carrier's own panel parts -- the button MCP23017 (0x20), the TLC59108 (0x40) and the
 # LCD MCP23017 (0x21) -- are still fitted, but are left entirely alone: not initialised, not
-# parked. `pwm-leds`, `character-display` and `pwm-steam-valve` all drive them, so `main.rs`
-# refuses to build any of them together with this. In the default set: building any of them
-# takes `--no-default-features` and the rest of the set spelled out.
+# parked. `pwm-leds` and `character-display` drive them, so `main.rs` refuses to build either
+# together with this. In the default set: building either takes `--no-default-features` and
+# the rest of the set spelled out. `pwm-steam-valve` combines with it; only the valve's
+# on-board button is on the carrier's expander, and under this feature that button is not read.
 eyespi-hmi = ["dep:variegated-lp5813", "dep:variegated-gs3-panel"]
 # Off by default and build-coverage only: this machine takes its weight from
 # `bluetooth-group-1-scale` instead. Kept so the Gravity paths still get compiled.
