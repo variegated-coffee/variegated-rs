@@ -1,15 +1,22 @@
 # Building and flashing
 
-This repository builds three firmwares for two chips:
+Every machine has two processors, and each runs its own firmware:
 
-| Firmware | Chip | Flashed with |
-|---|---|---|
-| `variegated-gs3-firmware` | RP2350 (Cortex-M33) | probe-rs, over SWD |
-| `variegated-silvia-firmware` | RP2350 (Cortex-M33) | probe-rs, over SWD |
-| `variegated-comms-firmware` | ESP32-C6 (RISC-V) | espflash, over USB |
+- the **application processor**, an RP2350 (Cortex-M33), which runs the machine. It is
+  flashed with probe-rs over SWD.
+- the **comms processor**, an ESP32-C6 (RISC-V), which handles Wi-Fi, Bluetooth and the web
+  interface. It is flashed with espflash over USB.
 
-A machine runs one of the two RP2350 firmwares on its application processor, and the comms
-firmware on its ESP32-C6. The two talk over the inter-processor link.
+The two talk over the inter-processor link.
+
+**The application firmware depends on your machine, so you pick one.** There are two, and
+each is built for its own board's pin map, so the firmware has to match the board it is
+flashed onto. The comms firmware is the same on both machines.
+
+| Your machine                                                 | Application processor | Comms processor |
+|--------------------------------------------------------------|---|---|
+| La Marzocco GS3 (dual boiler), on the GS3 carrier board      | `variegated-gs3-firmware` | `variegated-comms-firmware` |
+| Rancilio Silvia (single boiler), on the Silvia carrier board | `variegated-silvia-firmware` | `variegated-comms-firmware` |
 
 A plain clone is all it takes: nothing has to be checked out next to this repository. The
 forks it depends on are pinned git dependencies; see [Pinned forks](#pinned-forks).
@@ -23,26 +30,28 @@ forks it depends on are pinned git dependencies; see [Pinned forks](#pinned-fork
     `riscv32imac-unknown-none-elf` target.
 
   Run `rustup toolchain install` once in each of those two directories to install them.
-- **For the RP2350 firmwares:** [probe-rs](https://probe.rs), and a Femtoprobe (or another
+- **For the application firmware:** [probe-rs](https://probe.rs), and a Femtoprobe (or another
   SWD probe; see [Flashing](#flashing)).
 - **For the comms firmware:** [espflash](https://github.com/esp-rs/espflash), Node.js with
   npm, and a GitHub token with `read:packages` (the frontend's `@variegated-coffee` packages
   are published to GitHub Packages, which requires a token even for public packages).
 
-## The RP2350 firmwares: GS3 and Silvia
+## The application firmware: GS3 or Silvia
 
 ### Building
 
-From the repository root:
+From the repository root, build the firmware for your machine:
 
 ```bash
-cargo build --release -p variegated-gs3-firmware
-cargo build --release -p variegated-silvia-firmware
+cargo build --release -p variegated-gs3-firmware       # La Marzocco GS3
+cargo build --release -p variegated-silvia-firmware    # Rancilio Silvia
 ```
 
-`cargo build --release` on its own builds both, along with every other RP2350 crate in
-`default-members`. The target comes from `.cargo/config.toml`, so `--target` is not needed.
-The ELF lands in `target/thumbv8m.main-none-eabihf/release/<firmware name>`.
+The target comes from `.cargo/config.toml`, so `--target` is not needed. The ELF lands in
+`target/thumbv8m.main-none-eabihf/release/<firmware name>`.
+
+`cargo build --release` without `-p` builds both firmwares, along with every other RP2350
+crate in `default-members`. That is how a change is checked, but you only flash one.
 
 Each firmware's `default` feature set *is* its machine's configuration, so a plain build
 needs no `--features`. The pin and sensor map is `board-cfg.toml` in the firmware's
@@ -53,11 +62,14 @@ directory, wired in by its `build.rs`.
 
 ### Flashing
 
-From the firmware's own directory, with the probe connected:
+With the probe connected, run cargo from your machine's firmware directory:
 
 ```bash
-cd firmwares/variegated-gs3-firmware     # or variegated-silvia-firmware
-cargo run --release
+# La Marzocco GS3
+cd firmwares/variegated-gs3-firmware && cargo run --release
+
+# Rancilio Silvia
+cd firmwares/variegated-silvia-firmware && cargo run --release
 ```
 
 The runner is `./probe-runner.sh`, set in that directory's `.cargo/config.toml`. It:
@@ -68,12 +80,30 @@ The runner is `./probe-runner.sh`, set in that directory's `.cargo/config.toml`.
 3. runs `probe-rs run --chip RP235x --protocol swd`, which flashes the image, resets the
    chip, and streams its defmt log until you press Ctrl-C.
 
-With any other SWD probe, call probe-rs directly:
+With any other SWD probe, call probe-rs directly on your machine's ELF:
 
 ```bash
 probe-rs run --chip RP235x --protocol swd \
-    target/thumbv8m.main-none-eabihf/release/variegated-gs3-firmware
+    target/thumbv8m.main-none-eabihf/release/variegated-gs3-firmware     # or variegated-silvia-firmware
 ```
+
+### GS3: which carrier and front panel
+
+The GS3 firmware runs on two revisions of the carrier board, R0D and R1A. The front panel's
+buttons come either from the HMI module or from the R0D's own panel parts: its button
+expander, LED driver and LCD expander. Together, that makes three cases:
+
+| Carrier | Front panel | Build |
+|---|---|---|
+| R0D | HMI module | The default feature set, which includes `eyespi-hmi` |
+| R1A | HMI module | The default feature set, which includes `eyespi-hmi` |
+| R0D | The R0D's own panel | Without `eyespi-hmi`; see [Building a non-default GS3](#building-a-non-default-gs3) |
+
+**R1A has to use the HMI module.** It has no on-board MCP23017, and that is what the R0D's
+own panel reads its buttons through. The only other way to give an R1A buttons would be a
+backpack board, which has not been made yet. So the two features that drive the R0D's own
+panel, `character-display` and `pwm-leds`, apply to an R0D without the HMI module and to
+nothing else.
 
 ### GS3 features
 
@@ -81,32 +111,54 @@ probe-rs run --chip RP235x --protocol swd \
 |---|:-:|---|
 | `rp235xb` | ✓ | Selects the RP2350B, which the board uses. `rp235xa` and `rp2040` select other chips; nothing builds them. |
 | `tft-display` | ✓ | The NV3007 TFT and its panel renderer. |
-| `eyespi-hmi` | ✓ | The EyeSPI HMI board: the front-panel buttons on an MCP23008 (I2C0 0x20) and their RGB lights on two LP5813s. The carrier's own button expander, TLC59108 and LCD expander are left untouched. |
-| `gear-pump` | ✓ | The gear pump: its drive, RPM and flow readings. |
+| `eyespi-hmi` | ✓ | Uses the HMI module as the front panel, for its buttons and their lights. Required on R1A. Without it, the R0D's own panel is used. See [The front panel](#the-front-panel-hmi-module-or-r0d-panel). |
+| `gear-pump` | ✓ | The gear-pump upgrade: its speed is set by PWM, its RPM is read from its tachometer, and the stock rotary pump is held off. Without it, the stock rotary pump is switched on and off. The flow meter is read either way. |
 | `belka` | ✓ | Readings from a Belka Portal (a BLE conductivity and temperature sensor), relayed by the comms processor. |
 | `bluetooth-group-1-scale` | ✓ | A Bluetooth scale under group 1, reached through the comms processor. |
-| `sd-card-storage` | ✓ | The shot log on an SD card. |
-| `character-display` | | The 2x16 HD44780 LCD on the carrier's LCD MCP23017 (I2C 0x21). |
-| `pwm-leds` | | The breathing front-panel LEDs on the carrier's TLC59108 (I2C 0x40). |
-| `pwm-steam-valve` | | PWM rather than on/off control of the steam valve. |
+| `sd-card-storage` | ✓ | The shot log on a microSD card. |
+| `character-display` | | R0D without the HMI module only. The 2x16 HD44780 LCD on the R0D's LCD expander (MCP23017, I2C 0x21). |
+| `pwm-leds` | | R0D without the HMI module only. The breathing front-panel LEDs on the R0D's TLC59108 (I2C 0x40). |
+| `pwm-steam-valve` | | PWM rather than on/off control of the steam valve, on R0D or R1A and with either front panel. The valve is driven by commands (`SetSteamValveOpenness`) and routine steps. On an R0D without the HMI module, the on-board button also cycles it through its positions. |
 | `gravity` | | A Gravity scale over I2C. Build coverage only: the machine takes its weight from the Bluetooth scale. |
 
 Two rules are enforced with `compile_error!`, because cargo features cannot express them:
 
 - `gravity` and `bluetooth-group-1-scale` are mutually exclusive: the group has one scale.
-- `eyespi-hmi` excludes `character-display`, `pwm-leds` and `pwm-steam-valve`, which all
-  drive the carrier's own panel parts.
+- `eyespi-hmi` excludes `character-display` and `pwm-leds`, which drive parts of the R0D's
+  own panel.
 
-Building any of the optional carrier-panel features therefore means dropping `eyespi-hmi`.
-To do that, pass `--no-default-features` and spell out the rest of the default set:
+#### The front panel: HMI module or R0D panel
+
+`eyespi-hmi` decides which board the six front-panel buttons are read from, and what lights
+them. The TFT works the same way with either.
+
+| | HMI module (`eyespi-hmi`, the default): R0D or R1A | R0D's own panel (without `eyespi-hmi`): R0D only |
+|---|---|---|
+| Buttons | The module's MCP23008, at 0x20 on the Qwiic bus (I2C0), with its interrupt on GPIO 21 | The R0D's MCP23017, at 0x20 on the internal bus (I2C1), with its interrupt on GPIO 20 |
+| Button lights | RGB per button, from the module's two LP5813s | None per button. The R0D's TLC59108 LEDs breathe with `pwm-leds`, and are switched off without it |
+| Character LCD | None | The 2x16 LCD with `character-display`. Without it, the LCD expander's display lines are driven low |
+| R0D's on-board button (pin 7 of its button MCP23017) | Not read | Cycles the steam valve with `pwm-steam-valve`, and is not read otherwise |
+| R0D's TLC59108 and LCD expander | Not touched | Initialised, then driven or parked as above |
+
+### Building a non-default GS3
+
+Adding an optional feature to the default set only needs `--features`. For example, either
+carrier with the HMI module and a PWM steam valve:
+
+```bash
+cargo build --release -p variegated-gs3-firmware --features pwm-steam-valve
+```
+
+Dropping a default feature means passing `--no-default-features` and listing the rest of the
+default set. For example, an R0D using its own panel, with breathing LEDs and a PWM steam
+valve:
 
 ```bash
 cargo build --release -p variegated-gs3-firmware --no-default-features \
     --features rp235xb,tft-display,gear-pump,belka,bluetooth-group-1-scale,sd-card-storage,pwm-leds,pwm-steam-valve
 ```
 
-Without `eyespi-hmi`, `character-display` or `pwm-leds`, the carrier's expander and LED
-driver are still initialised, then parked (lines driven low, LEDs off).
+A machine with the stock pump leaves `gear-pump` out of the list in the same way.
 
 ### Silvia features
 
@@ -215,7 +267,7 @@ ESP32-C6 in the `esp-*` crates. What varies between builds is set through the en
 
 | Script | What it checks |
 |---|---|
-| `scripts/build-firmware.sh` | Every RP2350 configuration above, plus the LP5813 driver's examples. |
+| `scripts/build-firmware.sh` | Both RP2350 firmwares, in their default and several alternative configurations, plus the LP5813 driver's examples. |
 | `scripts/build-comms-firmware.sh` | The comms firmware. |
 | `scripts/test-host.sh` | Every host-testable suite. |
 | `scripts/test-mbedtls.sh` | The shot-upload crate against real MbedTLS, in a Linux container. Needs Docker. |
