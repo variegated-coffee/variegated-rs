@@ -12,6 +12,11 @@ with versioning them properly.
 Crates that *are* published on crates.io are versioned using Semver, but are not yet stable (as designated by the
 fact that they are all < 1.0.0). Breaking changes can and will occur between minor versions, but not between patch versions.
 
+## Building
+
+See [BUILD.md](BUILD.md) for building and flashing the three firmwares, and for their feature
+flags.
+
 ## Selected Crates
 
 ### variegated-hal
